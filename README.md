@@ -51,7 +51,7 @@ Check whether the API also handles empty requests. Reuse the same workers.
 - **Roster:** `/swarm agents` or `/agents` if unclaimed.
 - **Direct messages:** During a swarm, start with an exact worker or verifier address followed by whitespace and text, e.g. `@api check edge cases`. If `api` also names a local file or directory, Pi warns and sends nothing. Use the board (`o`, then `m`) for the worker or `@./api` for the file. A killed member's address also warns without forwarding. Bare `@api`, paths like `@api/routes.ts`, and unknown names remain normal Pi input.
 - **Approvals/questions:** `Alt+J` or `/swarm answer` opens the next request for review. Unlike `agy`, `Ctrl+K` does not approve anything; Pi's default editor uses it to delete to the end of the line.
-- **Stop:** `/swarm stop` or `/swarm cancel` cancels outstanding work, restores normal Pi tools and leaves the board for inspection. This is permanent for that team. Closing the board doesn't stop work or undo edits.
+- **Stop:** `/swarm stop` or `/swarm cancel` cancels outstanding work, restores normal Pi tools and leaves the board for inspection. Aborting a coordinator turn (e.g. Esc) or starting `/tree` navigation also stops the connected team so old work can't race a new conversation. These stops are permanent. Closing the board doesn't stop work or undo edits.
 
 | Board key | Action |
 | --- | --- |
@@ -65,7 +65,7 @@ Check whether the API also handles empty requests. Reuse the same workers.
 
 ## Reconnect a saved team
 
-Switching sessions, reloading or exiting disconnects workers. Reopening a session or navigating its tree shows only the branch's **read-only** board. Pi-swarm starts no workers or model calls. Don't send private `@name` messages while disconnected: ordinary input belongs to Pi, not the old team.
+Switching sessions, reloading or quitting normally disconnects workers without permanently stopping the team. Reopening a session or navigating its tree shows only the branch's **read-only** board. Pi-swarm starts no workers or model calls. On passive or stopped boards, recognized `@worker` DMs are blocked, not forwarded to ordinary Pi chat.
 
 1. Open the original saved Pi session in its original trusted project. Check `/session` if unsure.
 2. Inspect `/swarm board`, then use `/swarm resume` to reconnect. Resume itself does not run a model. Send fresh work in chat or message a worker to continue.
@@ -77,7 +77,7 @@ Resume checks Pi's project trust, session ID, file, working directory and latest
 - **Messages:** Workers wake with their recorded history on direct input or a public mention (`@api`, group `@fix`, `@all`). `@coordinator [done] tested` reports a task; only the coordinator's standalone `[done] summary` without mentions completes the swarm. `post_message` also accepts a channel and progress; `post_board` remains an alias.
 - **Channels:** Ask the coordinator to create channels, manage subscriptions or archive channels. Everyone sees main; the coordinator sees all channels. A worker posts to its first subscription by default. Explicit mentions cross channels. Use `@#build` for subscribers; `@#main` is invalid. Archived channels are read-only. Channels filter traffic, **not access**.
 - **Read and wait:** `read_board` defaults to the latest 20 posts. Use `since` for posts after a number, `seqs` for specific global numbers, `channel` to filter or `status` for the roster. `swarm_wait` parks a worker without polling; it waits for mentions by default, or any relevant post with `mentions_only: false`. `since` lets workers include arrivals during their turn. An armed `@monitor` can send a `[stall]` nudge after about three quiet minutes; that wake can cost tokens.
-- **Helpers:** Workers can add helpers. They can change their own model and manage or kill only their direct helpers, not peers or the coordinator. Helpers inherit subscriptions and cannot escape read-only or isolated work. Killing a parent doesn't kill its helpers. Killed names stay retired. Limits: 8 per batch, 16 live workers/verifiers total, bounded helper creation across the swarm and 8 KiB per JSON-quoted message.
+- **Helpers:** Workers can add helpers. They can change their own model and manage or kill only their direct helpers, not peers or the coordinator. Helpers inherit subscriptions and cannot escape read-only or isolated work. Killing a parent doesn't kill its helpers. Killed names stay retired. Limits: 8 per batch, 16 live workers/verifiers total and 8 KiB per JSON-quoted message. Non-coordinators may add at most 16 helpers across the swarm's lifetime, up to 2 helper generations deep.
 - **Models:** Workers default to the adding member's model. Request an available, in-scope `provider/model` or ask to switch a waiting worker back to the coordinator's model. Change the coordinator manually with Pi's `/model`. A paused worker needs a mention, DM or model change, not just a quota refresh. Use `/login`, provider settings or the environment; a parent-only `--api-key` isn't forwarded.
 
 ## Worker policy
@@ -93,7 +93,7 @@ Each worker wake launches Pi in RPC mode. Permission hooks reload; in-memory gra
 
 ## Files and privacy
 
-Workspace modes: `inherit` uses the existing checkout by default, `share` creates a separate linked Git worktree, and `branch` makes an independent local clone. Separate Git copies include staged, unstaged and non-ignored untracked files, not ignored dependencies. Non-Git copies are limited to 100,000 entries / 4 GiB. No automatic merge or push: review and land changes before removing a worker. Done leaves copies in place.
+Workspace modes: `inherit` uses the existing checkout by default, `share` creates a separate linked Git worktree, and `branch` makes an independent local clone. Separate Git copies include staged, unstaged and non-ignored untracked files, not ignored dependencies. Non-Git copies are limited to 100,000 entries / 4 GiB. No automatic merge or push: review and land changes before removing a worker. Done leaves copies in place. Independent clones are intentionally preserved even when their worker is removed.
 
 Posts are public to the team. DMs and replies aren't automatically posted but reach the worker's provider and recording. Forking shares recorded history, potentially including private messages. The coordinator may fork a named recording (including a killed worker) or its own saved conversation; workers are limited to themselves and their direct helpers. Keep secrets out. Worker sessions and optional `workspace/` copies live under `~/.pi/agent/swarm/<swarm-id>/<name>/` by default, even with a `--no-session` coordinator.
 

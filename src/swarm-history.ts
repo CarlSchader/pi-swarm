@@ -191,7 +191,10 @@ export function restoreBoard(ctx: ExtensionContext): State | undefined {
   if (state.channels) state.channels = [...channels.values()];
   state.members = [...members.values()];
   for (const m of state.members) {
-    if (m.state === "working") m.state = state.done ? "waiting" : "paused";
+    if (m.state !== "working") continue;
+    // Soft completion can leave a worker's assignment in flight.
+    m.state = !state.stopped && (m.role === "worker" || m.role === "verifier") ? "paused" : "waiting";
+    if (m.state === "paused") m.error = "Interrupted; mention this member to resume.";
   }
   return state;
 }

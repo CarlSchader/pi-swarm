@@ -6,6 +6,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
+import { setImmediate } from "node:timers/promises";
 import { SessionManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Swarm } from "../src/engine.ts";
 import { remember, verifyResume } from "../src/resume.ts";
@@ -153,6 +154,42 @@ test("real Pi saved session verifies after reload, ordinary chat, continuation a
   assert.ok(statSync(receipt).size <= 128);
   assert.doesNotMatch(readFileSync(receipt, "utf8"), /project goal|coordinator|tested/);
   if (process.platform !== "win32") assert.equal(statSync(receipt).mode & 0o777, 0o600);
+});
+
+test("soft-done recovery pauses interrupted workers for model retry or a private correction before replay", async t => {
+  const { file, state, append } = fixture(t);
+  const api = state.members.at(-1)!;
+  delete api.wait;
+  api.state = state.members[0].state = "working";
+  state.posts.push({ id: 2, time: 2, from: "coordinator", text: "@api retry assignment", to: ["api"] },
+    { id: 3, time: 3, from: "coordinator", text: "[done] summary", to: [] });
+  state.pendingPosts = { api: [2] };
+  append();
+  for (const action of ["model", "direct"]) {
+    const ctx = context(SessionManager.open(file));
+    const restored = restoreBoard(ctx)!;
+    assert.equal(restored.done, true);
+    assert.equal(restored.members[0].state, "waiting");
+    assert.equal(restored.members.at(-1)!.state, "paused");
+    verifyResume(ctx, restored);
+    const prompts: string[] = [];
+    const swarm = new Swarm(restored, {
+      async run(_member, prompt) { prompts.push(prompt); return undefined; },
+      changed() {}, wake() {}, notify() {},
+    });
+    t.after(() => swarm.dispose());
+    await setImmediate();
+    assert.deepEqual(prompts, []);
+    if (action === "model") swarm.model("api", "local/retry");
+    else swarm.direct("api", "private correction");
+    await setImmediate();
+    assert.equal(prompts.length, action === "model" ? 1 : 2);
+    if (action === "direct") assert.match(prompts[0], /private correction/);
+    assert.match(prompts.at(-1)!, /retry assignment/);
+  }
+  state.stopped = true;
+  append();
+  assert.equal(restoreBoard(context(SessionManager.open(file)))!.members.at(-1)!.state, "waiting");
 });
 
 test("trusted RPC reloads can continue repeatedly without keeping a State instance or creating UI", t => {
