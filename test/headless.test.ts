@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -16,7 +16,7 @@ const add: Reply = ["swarm", { action: "add", name: "qa", role: "verifier", brie
 const park: Reply = ["swarm_wait", {}];
 
 // A local scripted completions endpoint; no credentials, user configuration, or external calls.
-async function run(t: TestContext, mode: "print" | "json", task: string, lead: Reply[], review: Reply[] = [], resume = false) {
+async function run(t: TestContext, mode: "print" | "json", task: string, lead: Reply[], review: Reply[] = [], resume?: "saved" | "trusted-copy") {
   const home = mkdtempSync(join(tmpdir(), "pi-swarm-headless-"));
   let interrupt: () => void;
   const requests: { model: string; history: string; tools: string[] }[] = [];
@@ -59,11 +59,11 @@ async function run(t: TestContext, mode: "print" | "json", task: string, lead: R
   } } }));
   // Pi migrates JSONL files out of the agent root on startup. Keep the resume path stable.
   const file = join(home, "saved", "prior.jsonl");
-  async function launch(command: string) {
+  async function launch(command: string, session = file) {
     const child = spawn(pi, [
       ...(mode === "print" ? ["-p"] : ["--mode", "json"]), "--model", "local/lead",
-      ...(resume ? ["--session", file] : ["--no-session"]),
-      "--no-approve", "--no-context-files", "--no-skills", "--no-extensions", "-e", root,
+      ...(resume ? ["--session", session] : ["--no-session"]),
+      resume === "trusted-copy" ? "--approve" : "--no-approve", "--no-context-files", "--no-skills", "--no-extensions", "-e", root,
       "-e", join(import.meta.dirname, "fixtures/headless.ts"), `/swarm ${command}`,
     ], {
       cwd: home, stdio: ["ignore", "pipe", "pipe"], timeout: 12_000,
@@ -81,11 +81,25 @@ async function run(t: TestContext, mode: "print" | "json", task: string, lead: R
     assert.equal(prior.stdout.trim(), "Unrelated prior answer", prior.stderr);
     assert.ok(existsSync(file));
     requests.length = 0;
+    if (resume === "trusted-copy") {
+      const copy = join(home, "saved", "copy.jsonl");
+      copyFileSync(file, copy);
+      return launch(task, copy);
+    }
   }
   return launch(task);
 }
 
 for (const mode of ["print", "json"] as const) {
+  test(`${mode} returns the final report after post_message completion`, async t => {
+    const result = await run(t, mode, "check", [["post_message", { text: "[done] No changes" }], "Final report"]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(result.requests.length, 2);
+    assert.ok(!result.requests[1].tools.includes("write"));
+    if (mode === "print") assert.equal(result.stdout.trim(), "Final report");
+    else assert.match(result.stdout, /\[done\] No changes[\s\S]*Final report/);
+  });
+
   test(`${mode} waits through a parked coordinator, a denied worker prompt, finish and queued work`, async t => {
     const result = await run(t, mode, "check", [add, park, ["swarm", { action: "finish", summary: "Access denied" }],
       "Draft report", "Final report"], [["read", { path: "models.json" }], "Permission unavailable"]);
@@ -116,7 +130,7 @@ test("Pi blocks writes alongside finish and while reporting; settlement releases
   const [initial, report, retry, unrelated] = result.requests;
   assert.ok(initial.tools.includes("swarm"));
   for (const step of [report, retry]) {
-    assert.ok(!step.tools.some(n => ["swarm", "post_board", "read_board", "swarm_wait", "write", "bash", "edit"].includes(n)));
+    assert.ok(!step.tools.some(n => ["swarm", "post_message", "post_board", "read_board", "swarm_wait", "write", "bash", "edit"].includes(n)));
     assert.match(step.history, /Report results only/);
   }
   assert.ok(unrelated.tools.includes("write") && !unrelated.tools.includes("swarm"));
@@ -127,17 +141,27 @@ test("headless help and board make no model requests", async t => {
   assert.match(help.stdout, /quota heavy/i);
   const board = await run(t, "json", "board", []);
   assert.match(board.stdout, /No swarm on this branch/);
-  assert.equal(help.requests.length + board.requests.length, 0);
+  const remote = await run(t, "print", "join remote-id", []);
+  assert.match(remote.stdout, /not supported.*local/i);
+  assert.equal(help.requests.length + board.requests.length + remote.requests.length, 0);
 });
 
 test("resumed print info commands never replay the previous assistant answer", async t => {
   for (const [task, expected] of [["board", /Swarm: Saved project/], ["help", /quota heavy/i], ["stop", /^No active swarm\.$/]] as const) {
-    const result = await run(t, "print", task, [], [], true);
+    const result = await run(t, "print", task, [], [], "saved");
     assert.equal(result.code, 0, result.stderr);
     assert.match(result.stdout.trim(), expected, result.stderr);
     assert.doesNotMatch(result.stdout, /Unrelated prior answer/);
     assert.equal(result.requests.length, 0);
   }
+});
+
+test("failed stop on a copied session in a trusted project prints only the verification error to stderr", async t => {
+  const result = await run(t, "print", "stop", [], [], "trusted-copy");
+  assert.equal(result.code, 1);
+  assert.match(result.stderr, /Cannot verify this swarm/i);
+  assert.equal(result.stdout, "");
+  assert.equal(result.requests.length, 0);
 });
 
 test("print exits on plain replies, impossible waits, provider failures, and interrupts while parked", async t => {

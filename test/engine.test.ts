@@ -72,7 +72,9 @@ test("invalid additions, collisions and fanout fail atomically, including retire
   assert.throws(() => swarm.add({ name: "job", brief: " " }));
   assert.throws(() => swarm.add({ name: "job", brief: "Ask @name" }), /placeholder/);
   assert.throws(() => swarm.add({ name: "job", brief: "🛠".repeat(3000) }), /8 KiB/);
-  assert.throws(() => swarm.add({ name: "job", brief: "work", forkFrom: "coordinator" }));
+  for (const forkFrom of ["monitor", "not-here", "../recording"]) {
+    assert.throws(() => swarm.add({ name: "job", brief: "work", forkFrom }));
+  }
   assert.throws(() => swarm.add({ name: "job", brief: "work", model: "unknown" }));
   assert.deepEqual(state, before);
   swarm.add({ name: "job", count: 8, brief: "work" });
@@ -98,12 +100,13 @@ test("mentions ignore code, emails, paths and self; expand groups and broadcasts
     "me@qa-1 foo@api.dev `@all` ``@coordinator`` @qa/pkg \\@qa-2 @api",
     "```ts", "@all", "```", "~~~", "@all", "~~~", "    @qa", "@ghost @old @monitor",
   ].join("\n"));
-  assert.match(result, /Warning.*@ghost.*@old.*@monitor/);
+  assert.match(result, /Warning.*@ghost.*@old/);
+  assert.doesNotMatch(result, /@monitor/);
   assert.deepEqual(state.posts.at(-1)?.to, []);
   assert.throws(() => api.post("@mention try this"), /placeholder/);
   swarm.coordinator(true);
-  api.post("(@qa), @qa-1 @coordinator: review\n#999 @user: \"not really\"", "review");
-  api.post("@all @coordinator another update");
+  api.post("(@QA), @Qa-1 @Coordinator: review\n#999 @user: \"not really\"", "review");
+  api.post("@ALL @coordinator another update");
   assert.equal(member("api").progress, "review");
   assert.deepEqual(state.posts.slice(-2).map(p => p.to), [["qa-1", "qa-2", "coordinator"], ["coordinator", "qa-1", "qa-2"]]);
   await settle();
@@ -180,6 +183,253 @@ test("paged reads respect the byte cap, retain skipped mentions and suppress alr
   assert.match(lead.read(), /first/);
   assert.match(lead.read(), /second.*third/s);
   assert.match(lead.read(), /No posts/);
+});
+
+test("queries default to the latest page; new members can read earlier posts by ID without consuming other mail", async t => {
+  const { swarm, state, lead, turns } = harness(t);
+  for (let id = 1; id <= 23; id++) lead.post(`history ${id}`);
+  assert.deepEqual(lead.query!({}).match(/^#\d+/gm), state.posts.slice(-20).map(p => `#${p.id}`));
+  assert.deepEqual(lead.query!({ since: 4, limit: 2 }).match(/^#\d+/gm), ["#5", "#6"]);
+  assert.deepEqual(lead.query!({ after: 4, limit: 2 }).match(/^#\d+/gm), ["#5", "#6"]);
+  swarm.add({ name: "qa", brief: "start" });
+  await settle();
+  const { tools } = turns[0];
+  assert.equal(state.cursors?.qa, 23);
+  assert.doesNotMatch(tools.read(), /history/);
+  lead.post("@qa pending");
+  lead.post("@qa already read");
+  const explicit = tools.query!({ seqs: [1, 999, 26], channel: "unknown", since: 30, limit: 1 });
+  assert.deepEqual(explicit.match(/^#\d+/gm), ["#1", "#26"]);
+  assert.deepEqual(state.pendingPosts?.qa, [24, 25]);
+  tools.wait!({});
+  const status = tools.query!({ status: true, seqs: [25] });
+  assert.match(status, /@qa .*host\/default.*owner @coordinator.*workspace inherit.*wait mentions/);
+  assert.match(status, /@coordinator .*last post #26/);
+  assert.doesNotMatch(status, /pending|history|already read/);
+  for (const spec of [{ since: -1 }, { seqs: [0.5] }, { limit: 0 }, { channel: "missing" }]) {
+    assert.throws(() => tools.query!(spec));
+  }
+  turns[0].finish();
+  await settle();
+  assert.deepEqual(turns[1].prompt.match(/^#\d+/gm), ["#25"]);
+});
+
+test("wait catches posts during work, includes context on mention and never wakes repeatedly on old or own posts", async t => {
+  const { swarm, state, lead, turns } = harness(t);
+  swarm.add({ name: "qa", brief: "start" });
+  await settle();
+  lead.post("early context");
+  turns[0].tools.wait!({ since: 1 });
+  turns[0].finish();
+  await settle();
+  lead.post("later context");
+  await settle();
+  assert.equal(turns.length, 1);
+  lead.post("@QA take a look");
+  await settle();
+  assert.match(turns[1].prompt, /early context.*later context.*take a look/s);
+  lead.post("during work");
+  turns[1].tools.post("my own update");
+  turns[1].tools.wait!({ mentions_only: false });
+  lead.post("during shutdown");
+  turns[1].finish();
+  await settle();
+  assert.match(turns[2].prompt, /during work.*during shutdown/s);
+  assert.doesNotMatch(turns[2].prompt, /own update|early context/);
+  turns[2].tools.wait!({ since: 1, mentions_only: false });
+  turns[2].finish();
+  await settle();
+  assert.equal(turns.length, 3);
+  assert.deepEqual(state.pendingPosts, {});
+  lead.post("fresh");
+  await settle();
+  assert.deepEqual(turns[3].prompt.match(/^#\d+/gm), ["#8"]);
+  assert.throws(() => turns[3].tools.wait!({ since: -1 }));
+});
+
+test("wait skips explicitly read context and idle replies, including when Pi owns the busy coordinator turn", async t => {
+  const { swarm, lead, turns, wakes, state } = harness(t);
+  swarm.add({ name: "qa", brief: "start" });
+  await settle();
+  const { tools } = turns[0];
+  lead.post("context already seen");
+  assert.match(tools.query!({ seqs: [2] }), /already seen/);
+  tools.wait!({ mentions_only: false });
+  turns[0].finish("parking");
+  await settle();
+  assert.equal(turns.length, 1);
+  assert.equal(state.posts.length, 2);
+  swarm.coordinator(true);
+  tools.post("new finding");
+  lead.wait!({ mentions_only: false });
+  swarm.coordinator(false);
+  await settle();
+  assert.equal(wakes.length, 1);
+  assert.match(wakes[0], /new finding/);
+  assert.doesNotMatch(wakes[0], /already seen|parking/);
+});
+
+test("a mention during a busy coordinator turn does not hide earlier unseen context from wait", async t => {
+  const { swarm, lead, turns, wakes } = harness(t);
+  swarm.add({ name: "qa", brief: "start" });
+  await settle();
+  swarm.coordinator(true);
+  const { tools } = turns[0];
+  tools.post("already read");
+  lead.query!({ seqs: [2] });
+  tools.post("unseen context");
+  tools.post("@coordinator report");
+  await settle();
+  assert.deepEqual(wakes[0].match(/^#\d+/gm), ["#4"]);
+  lead.wait!({ mentions_only: false });
+  swarm.coordinator(false);
+  await settle();
+  assert.equal(wakes.length, 2);
+  assert.deepEqual(wakes[1].match(/^#\d+/gm), ["#3"]);
+});
+
+test("restoring an all-post wait retains sparse reads without an extra turn after a DM", async t => {
+  const live = harness(t);
+  live.swarm.add({ name: "qa", brief: "start" });
+  await settle();
+  live.lead.post("already read");
+  const { tools } = live.turns[0];
+  assert.match(tools.query!({ seqs: [2] }), /already read/);
+  tools.wait!({ mentions_only: false });
+  live.turns[0].finish();
+  await settle();
+  const restored = harness(t, structuredClone(live.snapshots.at(-1)!));
+  live.swarm.dispose();
+  restored.swarm.direct("qa", "private question");
+  await settle();
+  assert.match(restored.turns[0].prompt, /private question/);
+  restored.turns[0].finish("private answer");
+  await settle();
+  assert.equal(restored.turns.length, 1);
+  restored.lead.post("fresh context");
+  await settle();
+  assert.deepEqual(restored.turns[1].prompt.match(/^#\d+/gm), ["#3"]);
+});
+
+test("a restored all-post wait does not replay context read during a DM", async t => {
+  const live = harness(t);
+  live.swarm.add({ name: "qa", brief: "start" });
+  await settle();
+  live.turns[0].tools.wait!({ mentions_only: false });
+  live.turns[0].finish();
+  await settle();
+  live.swarm.direct("qa", "private question");
+  await settle();
+  live.lead.post("new public context");
+  assert.match(live.turns[1].tools.read(), /new public context/);
+  live.turns[1].finish();
+  await settle();
+  assert.equal(live.turns.length, 2);
+  const saved = live.snapshots.at(-1)!;
+  assert.equal(saved.cursors?.qa, 2);
+  assert.deepEqual(saved.members.find(m => m.name === "qa")?.wait, { since: 2, mentions_only: false });
+  live.swarm.dispose();
+  const restored = harness(t, structuredClone(saved));
+  restored.swarm.direct("qa", "private follow-up");
+  await settle();
+  assert.match(restored.turns[0].prompt, /private follow-up/);
+  restored.turns[0].finish();
+  await settle();
+  assert.equal(restored.turns.length, 1);
+});
+
+test("sparse reads advance a saved wait past queued mail but not unseen context", async t => {
+  const { swarm, lead, turns, snapshots } = harness(t);
+  swarm.add({ name: "qa", brief: "start" });
+  await settle();
+  const { tools } = turns[0];
+  tools.wait!({});
+  lead.post("@qa queued assignment");
+  lead.post("read first");
+  lead.post("unseen context");
+  lead.post("read later");
+  tools.query!({ seqs: [5, 3] });
+  const saved = snapshots.at(-1)!;
+  assert.equal(saved.cursors?.qa, 0);
+  assert.deepEqual(saved.pendingPosts?.qa, [1, 2]);
+  assert.equal(saved.members.find(m => m.name === "qa")?.wait?.since, 3);
+  turns[0].finish();
+  await settle();
+  assert.deepEqual(turns[1].prompt.match(/^#\d+/gm), ["#2", "#4"]);
+});
+
+test("a wait never drops a queued assignment in favor of a newer since or oversized context", async t => {
+  const { swarm, state, lead, turns } = harness(t);
+  swarm.add({ name: "qa", brief: "start" });
+  await settle();
+  lead.post(`@qa queued ${"a".repeat(6000)}`);
+  lead.post(`large context ${"b".repeat(6000)}`);
+  turns[0].tools.wait!({ since: 2 });
+  turns[0].finish();
+  await settle();
+  assert.match(turns[1].prompt, /queued.*read_board/s);
+  assert.ok(Buffer.byteLength(turns[1].prompt) <= 10 * 1024);
+  assert.deepEqual(state.pendingPosts, { qa: [2] });
+  turns[1].finish();
+  await settle();
+  assert.equal(turns.length, 2);
+  assert.match(turns[1].tools.read(), /large context/);
+});
+
+test("channel subscriptions filter default reads and waits; explicit IDs, wildcard reads and mentions cross channels", async t => {
+  const { swarm, lead, turns, member, state, wakes } = harness(t);
+  swarm.channel({ op: "create", channel: "docs", topic: "Writing" });
+  swarm.channel({ op: "create", channel: "api" });
+  swarm.add({ name: "writer", brief: "write", channels: ["docs", "api"] });
+  swarm.add({ name: "helper", brief: "help" }, "writer");
+  swarm.add({ name: "dev", brief: "code", channels: ["api"] });
+  assert.deepEqual(member("helper").channels, ["docs", "api"]);
+  assert.deepEqual(state.posts.map(p => p.channel), ["docs", "docs", "api"]);
+  await settle();
+  const writer = turns[0].tools;
+  const dev = turns[2].tools;
+  dev.wait!({ mentions_only: false });
+  for (const turn of turns) turn.finish();
+  await settle();
+  writer.post("draft");
+  assert.equal(state.posts.at(-1)?.channel, "docs");
+  await settle();
+  assert.equal(turns.length, 3);
+  assert.doesNotMatch(dev.query!({}), /draft/);
+  assert.match(dev.query!({ channel: "*" }), /draft/);
+  assert.match(dev.query!({ channel: "api", seqs: [4] }), /draft/);
+  assert.match(lead.query!({}), /draft/);
+  writer.post("shared", undefined, "main");
+  await settle();
+  assert.deepEqual(turns[3].prompt.match(/^#\d+/gm), ["#5"]);
+  assert.deepEqual(lead.query!({ channel: "main" }).match(/^#\d+/gm), ["#5"]);
+  turns[3].finish();
+  await settle();
+  dev.post("@#DOCS @writer please review");
+  assert.deepEqual(state.posts.at(-1)?.to, ["coordinator", "writer", "helper"]);
+  writer.post("@Dev cross-channel");
+  assert.deepEqual(state.posts.at(-1)?.to, ["dev"]);
+  await settle();
+  assert.equal(wakes.length, 1);
+  assert.deepEqual(turns.slice(4).map(turn => turn.name), ["writer", "helper", "dev"]);
+  assert.match(dev.query!({}), /cross-channel/);
+  assert.deepEqual(dev.query!({ channel: "docs", since: 1 }).match(/^#\d+/gm), ["#2", "#4", "#7"]);
+  assert.throws(() => writer.post("@#main forbidden"), /main/);
+  assert.throws(() => writer.post("invalid", undefined, "missing"), /Unknown/);
+  assert.throws(() => swarm.channel({ op: "subscribe", channel: "docs", name: "dev" }, "writer"));
+  assert.throws(() => swarm.channel({ op: "archive", channel: "docs" }, "dev"));
+  swarm.channel({ op: "subscribe", channel: "docs", name: "dev" });
+  swarm.channel({ op: "unsubscribe", channel: "api" }, "dev");
+  assert.deepEqual(member("dev").channels, ["docs"]);
+  swarm.channel({ op: "archive", channel: "docs" });
+  assert.match(swarm.channel({ op: "list" }), /#docs .*archived.*Writing/);
+  assert.throws(() => writer.post("more", undefined, "docs"), /read-only/);
+  assert.throws(() => swarm.add({ name: "new", brief: "write", channels: ["docs"] }), /read-only/);
+  writer.post("fallback");
+  assert.equal(state.posts.at(-1)?.channel, "api");
+  const restored = harness(t, structuredClone(state));
+  assert.match(restored.lead.query!({ channel: "docs" }), /draft/);
+  assert.deepEqual(state.posts.map(p => p.id), [1, 2, 3, 4, 5, 6, 7, 8]);
 });
 
 test("a sparse automatic wake cannot advance board reads past unseen posts", async t => {
@@ -266,6 +516,18 @@ test("a private correction can unblock a paused worker before a failed assignmen
   assert.doesNotMatch(JSON.stringify(state), /private/);
 });
 
+test("generating a helper brief does not suppress the parent's plain-text report to its owner", async t => {
+  const { swarm, turns, wakes, state } = harness(t);
+  swarm.add({ name: "parent", brief: "review" });
+  await settle();
+  swarm.add({ name: "helper", brief: "check one part" }, "parent");
+  turns[0].finish("parent result");
+  await settle();
+  assert.deepEqual(state.posts.slice(1).map(p => [p.from, p.to]), [["parent", ["helper"]], ["parent", ["coordinator"]]]);
+  assert.equal(wakes.length, 1);
+  assert.match(wakes[0], /parent result/);
+});
+
 test("a public final reply without a post reaches only the coordinator", async t => {
   const { swarm, state, turns, wakes } = harness(t);
   swarm.add({ name: "qa", count: 2, brief: "test" });
@@ -344,22 +606,96 @@ test("kill cancels groups permanently, suppresses late turns and permits forks o
   assert.equal(member("coordinator").state, "waiting");
 });
 
+test("helpers use their bound actor's model and restrictions and can manage only direct children", async t => {
+  const actors: string[] = [];
+  const { swarm, state, member, turns } = harness(t, undefined, {
+    async manage(actor, input) {
+      actors.push(actor);
+      return swarm.add({ name: input.name!, brief: input.brief!, workspace: "inherit", readOnly: false }, actor);
+    },
+  });
+  swarm.add({ name: "parent", brief: "review", model: "host/other", workspace: "branch", readOnly: true });
+  swarm.add({ name: "peer", brief: "work", forkFrom: "@coordinator" });
+  await settle();
+  const { tools } = turns[0];
+  const request = { action: "add" as const, name: "helper", brief: "ask @peer and @all", actor: "coordinator" };
+  await tools.manage!(request);
+  assert.deepEqual(actors, ["parent"]);
+  assert.equal(member("peer").forkFrom, "coordinator");
+  const helper = member("helper");
+  assert.equal(helper.owner, "parent");
+  assert.equal(helper.model, "host/other");
+  assert.equal(helper.workspace, "branch");
+  assert.ok(helper.isolated && helper.readOnly);
+  assert.equal(state.posts.at(-1)?.from, "parent");
+  assert.deepEqual(state.posts.at(-1)?.to, ["helper"]);
+  await assert.rejects(tools.manage!({ action: "finish" }), /coordinator/);
+  for (const target of ["parent", "peer", "coordinator"]) assert.throws(() => swarm.kill(target, "parent"));
+  for (const target of ["peer", "coordinator"]) {
+    assert.throws(() => swarm.model(target, "host/other", "parent"));
+    assert.throws(() => swarm.add({ name: "fork", brief: "work", forkFrom: target }, "parent"));
+  }
+  swarm.add({ name: "sub", brief: "work", forkFrom: "helper" }, "helper");
+  assert.throws(() => swarm.add({ name: "deep", brief: "work" }, "sub"), /generations/);
+  assert.throws(() => swarm.kill("sub", "parent"));
+  swarm.model("parent", "host/next", "parent");
+  assert.equal(turns[0].model, "host/other");
+  await settle();
+  for (const turn of turns) turn.finish();
+  await settle();
+  assert.equal(turns.length, 4);
+  swarm.model("all", "host/helpers", "parent");
+  assert.equal(helper.model, "host/helpers");
+  assert.equal(member("sub").model, "host/other");
+  swarm.direct("parent", "continue");
+  await settle();
+  assert.equal(turns[4].model, "host/next");
+  swarm.kill("all", "parent");
+  assert.equal(helper.state, "killed");
+  swarm.add({ name: "fork", brief: "continue", forkFrom: "helper" }, "parent");
+  swarm.kill("parent");
+  assert.equal(member("sub").state, "waiting");
+  assert.equal(member("peer").state, "waiting");
+  assert.equal(member("fork").state, "working");
+  await assert.rejects(tools.manage!(request), /not active/);
+  assert.throws(() => swarm.add({ name: "again", brief: "new" }, "parent"));
+});
+
+test("helper churn stays capped across kills and restoration; invalid ownership cannot be restored", t => {
+  const { swarm, state } = harness(t);
+  swarm.add({ name: "lead", brief: "check", isolated: true, readOnly: true });
+  for (const name of ["one", "two"]) {
+    swarm.add({ name, count: 8, brief: "work" }, "lead");
+    swarm.kill(name, "lead");
+  }
+  const restored = harness(t, structuredClone(state));
+  assert.throws(() => restored.swarm.add({ name: "more", brief: "work" }, "lead"), /lifetime/);
+  for (const patch of [{ owner: "missing" }, { owner: "one-1" }, { readOnly: false },
+    { isolated: false, workspace: "inherit" }, { forkFrom: "coordinator" }]) {
+    const saved = structuredClone(state);
+    Object.assign(saved.members[3], patch);
+    assert.throws(() => harness(t, saved));
+  }
+});
+
 test("monitor waits for all activity to end and cannot cycle on its own wakeups", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const { swarm, state, turns, wakes, lead } = harness(t);
   swarm.add({ name: "qa", brief: "review" });
   await settle();
-  t.mock.timers.tick(60_000);
+  t.mock.timers.tick(240_000);
   swarm.coordinator(true);
   turns[0].finish();
   await settle();
-  t.mock.timers.tick(60_000);
+  t.mock.timers.tick(240_000);
   assert.equal(state.posts.length, 1);
   swarm.coordinator(false);
-  t.mock.timers.tick(30_000);
+  t.mock.timers.tick(179_999);
+  assert.equal(state.posts.length, 1);
+  t.mock.timers.tick(1);
   await settle();
   assert.equal(state.posts.at(-1)?.from, "monitor");
-  assert.match(wakes[0], /@monitor.*@coordinator/);
+  assert.match(wakes[0], /@monitor.*@coordinator.*\[stall\]/);
   swarm.coordinator(true);
   lead.post("still waiting");
   swarm.coordinator(false);
@@ -371,9 +707,14 @@ test("monitor waits for all activity to end and cannot cycle on its own wakeups"
   await settle();
   turns[1].finish();
   await settle();
-  t.mock.timers.tick(30_000);
+  t.mock.timers.tick(180_000);
   await settle();
   assert.equal(wakes.length, 2);
+  lead.post("@monitor resume");
+  t.mock.timers.tick(180_000);
+  await settle();
+  assert.equal(wakes.length, 3);
+  assert.equal(turns.length, 2);
 });
 
 test("restoring a paused worker is inert; an explicit model resume arms one stall warning", async t => {
@@ -385,26 +726,101 @@ test("restoring a paused worker is inert; an explicit model resume arms one stal
   await settle();
   const { swarm, state, turns, wakes } = harness(t, structuredClone(first.state));
   first.swarm.dispose();
-  t.mock.timers.tick(90_000);
+  t.mock.timers.tick(240_000);
   await settle();
   assert.deepEqual([turns, wakes], [[], []]);
   swarm.model("qa", "host/new");
   await settle();
   turns[0].finish();
   await settle();
-  t.mock.timers.tick(30_000);
+  t.mock.timers.tick(180_000);
   await settle();
   assert.equal(state.posts.at(-1)?.from, "monitor");
   assert.equal(wakes.length, 1);
   swarm.coordinator(true);
   swarm.coordinator(false);
-  t.mock.timers.tick(90_000);
+  t.mock.timers.tick(240_000);
   await settle();
   assert.equal(wakes.length, 1);
   assert.equal(turns.length, 1);
 });
 
-for (const action of ["finish", "dispose"] as const) {
+test("completion parks the same roster without polling; direct and public work can continue", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { swarm, state, turns, member, lead, wakes } = harness(t);
+  swarm.add({ name: "qa", brief: "review" });
+  const qa = member("qa");
+  await settle();
+  turns[0].tools.post("@coordinator [done] verified");
+  turns[0].tools.wait!({ mentions_only: false });
+  turns[0].finish();
+  await settle();
+  assert.equal(state.done, false);
+  assert.equal(qa.progress, "done");
+  lead.post("[done] shipped");
+  assert.equal(state.done, true);
+  assert.equal(member("coordinator").progress, "done");
+  assert.equal(state.posts.length, 3);
+  t.mock.timers.tick(600_000);
+  await settle();
+  assert.equal(wakes.length, 1);
+  assert.equal(turns.length, 1);
+  swarm.direct("qa", "private followup");
+  await settle();
+  assert.match(turns[1].prompt, /private followup/);
+  assert.equal(qa.progress, undefined);
+  turns[1].finish("private reply");
+  await settle();
+  assert.equal(state.posts.length, 3);
+  swarm.followUp();
+  assert.equal(state.done, false);
+  assert.equal(member("coordinator").progress, undefined);
+  swarm.finish("second report @all");
+  assert.equal(state.posts.at(-1)?.text, "[done] second report @all");
+  assert.deepEqual(state.posts.at(-1)?.to, []);
+  lead.post("@qa [done] check the report");
+  assert.equal(state.done, false);
+  assert.equal(member("qa"), qa);
+  await settle();
+  assert.equal(turns.length, 3);
+  assert.match(turns[2].prompt, /check the report/);
+  turns[2].tools.post("[done] verified again");
+  assert.equal(state.done, false);
+  lead.post("[done] @qa one more");
+  assert.equal(state.done, false);
+  swarm.finish("[done] final");
+  assert.equal(state.posts.at(-1)?.text, "[done] final");
+  swarm.stop("Stopped by the user.");
+  assert.equal(state.stopped, true);
+  assert.equal(turns[2].signal.aborted, true);
+});
+
+test("finish preserves active and queued work; late results reopen and reach the coordinator", async t => {
+  const { swarm, state, turns, wakes, lead } = harness(t);
+  swarm.add({ name: "qa", brief: "review" });
+  await settle();
+  lead.post("@qa next task");
+  swarm.add({ name: "other", brief: "help" });
+  swarm.board("other").post("@coordinator queued");
+  swarm.finish("ready");
+  assert.equal(state.done, true);
+  assert.equal(turns[0].signal.aborted, false);
+  assert.deepEqual(state.pendingPosts, { qa: [1, 2], other: [3], coordinator: [4] });
+  await settle();
+  assert.match(wakes[0], /queued/);
+  assert.equal(turns[1].name, "other");
+  turns[0].finish("late results");
+  await settle();
+  assert.equal(state.done, false);
+  assert.match(wakes[1], /late results/);
+  assert.match(turns[2].prompt, /next task/);
+  turns[1].finish();
+  turns[2].finish();
+  await settle();
+  assert.deepEqual(state.pendingPosts, {});
+});
+
+for (const action of ["stop", "dispose"] as const) {
   test(`${action} cancels in-flight and queued work, including coordinator and monitor callbacks`, async t => {
     t.mock.timers.enable({ apis: ["setTimeout"] });
     const { swarm, state, lead, turns, wakes, notices, snapshots } = harness(t);
@@ -413,10 +829,13 @@ for (const action of ["finish", "dispose"] as const) {
     turns[0].tools.post("@coordinator queued");
     swarm.direct("qa", "private");
     swarm.add({ name: "next", brief: "start" });
-    if (action === "finish") swarm.finish("Done @all");
+    if (action === "stop") swarm.stop("Done @all");
     else swarm.dispose();
     assert.equal(turns[0].signal.aborted, true);
-    assert.equal(state.done, action === "finish");
+    assert.equal(state.done, action === "stop");
+    assert.equal(!!state.stopped, action === "stop");
+    assert.throws(() => swarm.followUp());
+    assert.throws(() => turns[0].tools.wait!({}));
     if (state.done) {
       assert.equal(state.posts.at(-1)?.text, "Done @all");
       assert.deepEqual(state.posts.at(-1)?.to, []);
@@ -428,7 +847,7 @@ for (const action of ["finish", "dispose"] as const) {
     assert.throws(() => lead.post("new"));
     assert.throws(() => swarm.add({ name: "oops", brief: "work" }));
     assert.throws(() => swarm.direct("qa", "new"));
-    t.mock.timers.tick(120_000);
+    t.mock.timers.tick(240_000);
     await settle();
     assert.equal(turns.length, 1);
     assert.equal(snapshots.length, snapshotCount);
@@ -448,7 +867,7 @@ test("closing a quiet swarm disarms an already scheduled monitor", async t => {
   await settle();
   finished.swarm.finish("complete");
   disposed.swarm.dispose();
-  t.mock.timers.tick(90_000);
+  t.mock.timers.tick(240_000);
   await settle();
   assert.equal(finished.state.posts.length, 2);
   assert.equal(disposed.state.posts.length, 1);
@@ -469,7 +888,7 @@ test("restoration is inert; interrupted work resumes with public mail and IDs, n
   const saved: State = JSON.parse(JSON.stringify(first.state));
   first.swarm.dispose();
   const { swarm, state, member, turns, wakes, snapshots } = harness(t, saved);
-  t.mock.timers.tick(120_000);
+  t.mock.timers.tick(240_000);
   await settle();
   assert.deepEqual([turns, wakes, snapshots], [[], [], []]);
   assert.equal(member("qa").state, "paused");

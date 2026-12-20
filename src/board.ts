@@ -7,10 +7,21 @@ import type { Member, Post, State } from "./types.ts";
 
 export interface BoardSource {
   state(): State | undefined;
+  connected?(): boolean;
   transcript(name: string): string[];
   pending(): number;
   direct(name: string, text: string): void;
   answer(): Promise<void>;
+}
+
+export function connected(source: BoardSource, state: State) {
+  return !state.stopped && (source.connected?.() ?? true);
+}
+
+export function boardStatus(source: BoardSource, state: State) {
+  if (state.stopped) return "Stopped";
+  if (!connected(source, state)) return "Read-only";
+  return state.done ? "Done" : "";
 }
 
 // Board text, including tool output and pasted input, is not trusted terminal markup.
@@ -20,6 +31,10 @@ export function single(text: string): string {
 
 function multiline(text: string): string {
   return text.replace(/\r\n?/g, "\n").replaceAll("\t", "   ").split("\n").map(single).join("\n");
+}
+
+export function channelLabel(post: Post): string {
+  return post.channel ? ` #${single(post.channel)}` : "";
 }
 
 function clock(post: Post, seconds = false): string {
@@ -40,10 +55,21 @@ function status(theme: Theme, member: Member): string {
   }
 }
 
-function details(member: Member, width: number): string[] {
+export function workerInfo(m: Member): string {
+  if (m.role !== "worker" && m.role !== "verifier") return "";
+  const wait = m.wait?.mentions_only === false ? "any relevant post" : "mentions only";
+  const since = m.wait?.since === undefined ? "" : ` since #${m.wait.since}`;
+  return [`owner @${m.owner ?? "coordinator"}`, `workspace ${m.workspace ?? (m.isolated ? "share" : "inherit")}`,
+    m.channels?.map(c => `#${c}`).join(", "), (m.wait || m.state === "waiting") && `wait: ${wait}${since}`]
+    .filter(Boolean).join(" · ");
+}
+
+function details(member: Member, width: number, state: State): string[] {
   const fields = [member.role, member.model, member.group && `@${member.group}`,
     member.isolated && "isolated", member.readOnly && "read only", member.forkFrom && `fork of @${member.forkFrom}`];
-  return [fields.filter(Boolean).join(" · "), member.error, member.progress, member.brief]
+  const channels = member.role === "coordinator" ? (state.channels ?? []).map(c =>
+    `#${c.name}${c.archived ? " (archived)" : ""} · @${c.creator}${c.topic ? ` · ${c.topic}` : ""}`) : [];
+  return [fields.filter(Boolean).join(" · "), workerInfo(member), member.error, member.progress, member.brief, ...channels]
     .flatMap(text => text ? wrapTextWithAnsi(multiline(text), width) : []);
 }
 
@@ -64,7 +90,7 @@ interface Conversation {
   follow: boolean;
   input?: Input;
   notice?: string;
-  cache?: { width: number; lines: string[] };
+  cache?: { width: number; live: boolean; lines: string[] };
 }
 interface Host {
   tui: TUI;
@@ -171,7 +197,7 @@ export class Board implements Component {
   }
 
   private canMessage(member: Member): boolean {
-    return !this.state.done && member.state !== "killed" && (member.role === "worker" || member.role === "verifier");
+    return connected(this.host.source, this.state) && member.state !== "killed" && (member.role === "worker" || member.role === "verifier");
   }
 
   private compose(view: Conversation, data: string, submit: boolean, cancel: boolean): void {
@@ -221,11 +247,11 @@ export class Board implements Component {
     const last = matchesKey(data, "shift+g");
     const move = (index: number) => first ? 0 : last ? Infinity : Math.max(0, index + (up ? -1 : 1));
 
-    if (view?.input) {
+    if (view?.input && connected(source, this.state)) {
       this.compose(view, data, keys.matches(data, "tui.input.submit"), cancel);
     } else if (matchesKey(data, "q")) {
       return this.close();
-    } else if (matchesKey(data, "alt+j") && source.pending()) {
+    } else if (matchesKey(data, "alt+j") && connected(source, this.state) && source.pending()) {
       return this.close(true);
     } else if (view) {
       const member = this.roster.find(m => m.name === view.name);
@@ -290,19 +316,25 @@ export class Board implements Component {
 
   private header(width: number, rows: number, overview: boolean): string[] {
     const { theme } = this.host;
-    const { posts, title, done, goal } = this.state;
+    const { posts, title, goal } = this.state;
+    const status = boardStatus(this.host.source, this.state);
     const queen = overview && width >= 60 && rows >= 35;
     const lead = theme.fg("accent", theme.bold((queen ? "" : "🐝 ") + (width >= 48 ? "Swarm board " : "")));
     const flag = this.follow ? "on" : "off";
     const info = (width < 36 ? ` · ${posts.length} · ` : ` · ${posts.length} posts · `)
       + theme.fg(this.follow ? "success" : "muted", width < 36 ? `f:${flag}` : `[follow: ${flag}]`)
-      + (done ? theme.fg("success", " · Done") : "");
+      + (status ? theme.fg(status === "Done" ? "success" : "muted", ` · ${status}`) : "");
     const room = width - visibleWidth(lead + info) - (queen ? 12 : 0);
     const lines = [lead + theme.bold(truncateToWidth(`"${single(title)}"`, room, "…")) + info];
     if (!overview) return lines;
 
     const tasks = this.roster.filter(m => (m.role === "worker" || m.role === "verifier") && m.state !== "killed");
-    const complete = tasks.filter(m => /^(done|completed?|verified)$/i.test(m.progress ?? ""));
+    const complete = tasks.filter(m => {
+      if (/^(?:done|completed?|verified)$/i.test(m.progress ?? "") || /^\[done\](?:\s|$)/i.test(m.progress ?? "")) return true;
+      if (m.state !== "waiting" || m.progress) return false;
+      const last = posts.findLast(p => p.from === m.name || p.to.includes(m.name));
+      return last?.from === m.name && /^(?:@#?[\w-]+\s+)*\[done\](?:\s|$)/i.test(last.text.trim());
+    });
     const blocked = tasks.filter(m => m.state === "paused" || /^(blocked|failed)/i.test(m.progress ?? ""));
     lines.push(theme.bold("Overview") + theme.fg("muted", ` · ${complete.length} of ${tasks.length} tasks done`)
       + (blocked.length ? theme.fg("warning", ` · ${blocked.length} blocked`) : ""));
@@ -327,14 +359,15 @@ export class Board implements Component {
     const waiting = this.roster.filter(m => m.state === "waiting").length;
     const info = `${this.roster.length} members, ${waiting} waiting` + (same && this.roster.length ? ` · all on ${single(this.roster[0].model)}` : "");
     const selected = this.roster[this.member];
-    const extra = this.showDetails && selected ? details(selected, Math.max(1, width - 4)) : [];
+    const extra = this.showDetails && selected ? details(selected, Math.max(1, width - 4), this.state) : [];
     const nameWidth = Math.min(Math.max(1, width - 16), this.nameWidth);
     const lines = windowed(this.roster, this.member, height, extra, (m, chosen) => {
       const active = chosen && this.pane === "Roster";
       const prefix = (active ? "> " : "  ") + (m.state === "killed" ? "   " : "🐝 ");
       const name = prefix + truncateToWidth(single(m.name), nameWidth, "…", true);
       const last = this.state.posts.findLast(p => p.from === m.name);
-      const meta = (last ? `  posted ${age(last)}` : "") + (same ? "" : `  ${single(m.model)}`);
+      const owner = m.owner && m.owner !== "coordinator" ? `  owner @${single(m.owner)}` : "";
+      const meta = owner + (last ? `  posted ${age(last)}` : "") + (same ? "" : `  ${single(m.model)}`);
       return (active ? theme.fg("accent", theme.bold(name)) : name) + `  ${status(theme, m)}` + theme.fg("muted", meta);
     });
     return [this.heading("Roster", info), ...lines];
@@ -342,18 +375,19 @@ export class Board implements Component {
 
   private renderPosts(width: number, height: number): string[] {
     const { theme } = this.host;
-    const info = this.filter ? `@${single(this.filter)} · ${this.posts.length} of ${this.state.posts.length}` : `${this.posts.length} total`;
+    let info = this.filter ? `@${single(this.filter)} · ${this.posts.length} of ${this.state.posts.length}` : `${this.posts.length} total`;
+    for (const c of this.state.channels ?? []) info += ` · #${single(c.name)}${c.archived ? " (archived)" : ""}`;
     const selected = this.posts[this.post];
     const extra = this.expanded && selected && height > 1 ? wrapTextWithAnsi(multiline(selected.text), Math.max(1, width - 4)) : [];
     const lines = windowed(this.posts, this.post, height, extra, (p, chosen) => {
       const time = width >= 40 ? ` ${clock(p)}` : "";
       const author = truncateToWidth(single(p.from), Math.min(this.nameWidth, Math.max(1, Math.floor(width / 4))), "…", width >= 70);
       const id = String(p.id).padEnd(width >= 70 ? 3 : 1);
-      const prefix = `${chosen ? ">" : " "} #${id}${time} ${author}`;
+      const prefix = `${chosen ? ">" : " "} #${id}${time} ${author}${channelLabel(p)}`;
       const label = theme.fg(chosen ? "accent" : "text", theme.bold(prefix));
       if (chosen && extra.length) return label;
       const text = truncateToWidth(single(p.text), width, "…");
-      return label + " " + (p.to.length ? text.replace(/@[\w-]+/g, mention => theme.fg("syntaxType", mention)) : theme.fg("muted", text));
+      return label + " " + (p.to.length ? text.replace(/@#?[\w-]+/g, mention => theme.fg("syntaxType", mention)) : theme.fg("muted", text));
     });
     if (!lines.length) lines.push(theme.fg("muted", "  No posts yet"));
     return [this.heading("Posts", info), ...lines];
@@ -377,11 +411,12 @@ export class Board implements Component {
     }
     this.offset = Math.min(this.offset, Math.max(0, text.length - height));
     const end = Math.min(text.length, this.offset + height);
-    const info = `#${post.id} ${single(post.from)} · ${clock(post, true)} · lines ${Math.min(this.offset + 1, end)}–${end} of ${text.length}`;
+    const info = `#${post.id} ${single(post.from)}${channelLabel(post)} · ${clock(post, true)} · lines ${Math.min(this.offset + 1, end)}–${end} of ${text.length}`;
     return [this.heading("Message", info), ...text.slice(this.offset, end).map(line => `  ${line}`)];
   }
 
   private pending(): string | undefined {
+    if (!connected(this.host.source, this.state)) return;
     const count = this.host.source.pending();
     if (!count) return;
     const action = this.conversation?.input ? "esc cancel draft" : "alt+j answer · q return to prompt";
@@ -416,12 +451,17 @@ export class Board implements Component {
     const { source, theme } = this.host;
     const m = this.roster.find(member => member.name === view.name);
     if (!m) return ["Member no longer available · esc back"];
-    if (view.cache?.width !== width) {
-      const lines = [...details(m, width), ""];
-      if (m.role === "coordinator" || m.role === "monitor") {
-        lines.push(theme.bold("Public posts") + (m.role === "coordinator" ? " · q return to coordinator chat" : ""));
+    const live = connected(source, this.state);
+    if (!live) {
+      view.input = undefined;
+      view.notice = undefined;
+    }
+    if (view.cache?.width !== width || view.cache.live !== live) {
+      const lines = [...details(m, width, this.state), ""];
+      if (!live || m.role === "coordinator" || m.role === "monitor") {
+        lines.push(theme.bold("Public posts") + (live && m.role === "coordinator" ? " · q return to coordinator chat" : ""));
         for (const p of this.state.posts) {
-          if (p.from === m.name) lines.push(...wrapTextWithAnsi(`#${p.id} ${multiline(p.text)}`, width));
+          if (p.from === m.name) lines.push(...wrapTextWithAnsi(`#${p.id}${channelLabel(p)} ${multiline(p.text)}`, width));
         }
       } else {
         lines.push(theme.bold("Conversation"));
@@ -431,7 +471,7 @@ export class Board implements Component {
           lines.push(theme.fg("error", `Transcript unavailable: ${single(String(error))}`));
         }
       }
-      view.cache = { width, lines };
+      view.cache = { width, lines, live };
     }
     const text = view.cache.lines;
     const footer = [view.notice, this.pending()].filter((line): line is string => !!line);
@@ -446,7 +486,8 @@ export class Board implements Component {
     const bottom = Math.max(0, text.length - height);
     view.offset = view.follow ? bottom : Math.min(view.offset, bottom);
     const body = text.slice(view.offset, view.offset + height);
-    const head = theme.fg("accent", theme.bold(`🐝 @${single(m.name)}`)) + `  ${status(theme, m)}  ${single(m.model)}`;
+    const badge = live ? "" : ` · ${boardStatus(source, this.state)}`;
+    const head = theme.fg("accent", theme.bold(`🐝 @${single(m.name)}${badge}`)) + `  ${status(theme, m)}  ${single(m.model)}`;
     return [head, theme.fg("border", "─".repeat(width)), ...body, ...Array(height - body.length).fill(""), ...footer].slice(-rows);
   }
 

@@ -1,16 +1,21 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { SessionManager, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { Value } from "typebox/value";
+import { Swarm } from "../src/engine.ts";
+import { manageSchema } from "../src/schemas.ts";
 import type { BoardTools, Member } from "../src/types.ts";
 import type { UsageRecord } from "../src/worker-rpc.ts";
 import { capturePolicy, Workers } from "../src/workers.ts";
 
 const worker: Member = { name: "api", role: "worker", state: "working", model: "faux/first", brief: "Check API" };
-const board: BoardTools = { post: () => "posted", read: () => "no posts", status: () => "current roster" };
+const board: BoardTools = { post: () => "posted", read: () => "no posts", status: () => "current roster", manage: async () => "ok" };
+const publicTools = ["post_board", "post_message", "read_board", "status", "swarm", "swarm_wait"];
 
 function setup(t: TestContext) {
   const root = mkdtempSync(join(tmpdir(), "pi-swarm-workers-"));
@@ -42,6 +47,18 @@ function setup(t: TestContext) {
   return { workers, options, ctx, agent, settings, cwd, usage, notifications, controller, signal: controller.signal };
 }
 
+test("shared management schema accepts both spellings, never caller identity or session paths", () => {
+  for (const spec of [
+    { action: "add", name: "qa", count: 2, isolated: true, readOnly: true, forkFrom: "@api" },
+    { action: "add", name: "qa", n: 2, workspace: "branch", channels: ["team"], fork: "coordinator" },
+    { action: "channel", op: "create", channel: "team", topic: "Tests" },
+    { action: "model", target: "qa" }, { action: "kill", all: true },
+  ]) assert.ok(Value.Check(manageSchema, spec));
+  for (const spec of [{ actor: "api" }, { owner: "coordinator" }, { fork: "/tmp/session" }, { forkFrom: "../api" },
+    { workspace: "invalid" }, { n: 0 }, { count: 1.5 }]) assert.ok(!Value.Check(manageSchema, { action: "add", ...spec }));
+  assert.ok(!Value.Check(manageSchema, {}));
+});
+
 test("Pi RPC executes synchronous board tools, parks without another turn and accounts only new usage", async t => {
   const { workers, usage, signal, options, ctx } = setup(t);
   const calls: unknown[] = [];
@@ -69,6 +86,244 @@ test("Pi RPC executes synchronous board tools, parks without another turn and ac
   assert.equal(usage.length, 3);
 });
 
+test("a public report followed by wait parks in one Pi turn, but a failed report still gets feedback", async t => {
+  const { workers, signal, usage } = setup(t);
+  const calls: unknown[] = [];
+  const tools: BoardTools = {
+    ...board,
+    post(text, progress, channel) { calls.push([text, progress, channel]); return "posted"; },
+    wait(spec) { calls.push(spec); return "parked"; },
+  };
+  const helper = { ...worker, owner: "api", name: "check", channels: ["checks"] };
+  assert.equal(await workers.run(helper, "report", signal, tools), undefined);
+  assert.deepEqual(calls, [["@api [done] verified", "checked", "checks"], { since: 7, mentions_only: false }]);
+  assert.equal(usage.length, 1);
+  const logs = workers.transcript("check").join("\n");
+  assert.match(logs, /Public brief from @api/);
+  assert.match(logs, /Subscribed channels.*checks/);
+  assert.match(logs, /swarm_wait returned: Wait requested/);
+  calls.length = 0;
+  const failed = await workers.run(helper, "report", signal, {
+    ...tools, post() { throw new Error("archived channel"); },
+  });
+  assert.equal(failed, "follow-up after failed report");
+  assert.deepEqual(calls, [], "a continued turn must not register its earlier wait");
+  assert.equal(usage.length, 3);
+  assert.match(workers.transcript("check").join("\n"), /context only, do not repeat completed work[\s\S]*archived channel/);
+});
+
+test("failed post + wait still delivers the subsequent plain-text answer to the coordinator", { timeout: 8_000 }, async t => {
+  const { workers } = setup(t);
+  const state = Swarm.initial("check", worker.model);
+  let settled!: () => void;
+  const done = new Promise<void>(resolve => { settled = resolve; });
+  const swarm = new Swarm(state, {
+    run: (member, _prompt, signal, tools) => workers.run(member, "report", signal, {
+      ...tools, post() { throw new Error("archived channel"); },
+    }),
+    changed: () => { if (state.members.some(m => m.name === worker.name && m.state !== "working")) settled(); },
+    wake() {}, notify() {},
+  });
+  t.after(() => swarm.dispose());
+  swarm.add({ name: worker.name, brief: worker.brief });
+  await done;
+  assert.equal(state.members.find(m => m.name === worker.name)?.wait, undefined);
+  assert.equal(state.posts.at(-1)?.text, "@coordinator follow-up after failed report");
+});
+
+test("Pi forwards rich board queries and asynchronous helper actions to the caller-bound board", async t => {
+  const { workers, signal, usage } = setup(t);
+  const calls: unknown[] = [];
+  await workers.run(worker, "manage", signal, {
+    ...board,
+    query(spec) { calls.push(spec); return "#3 checks"; },
+    async manage(input) {
+      calls.push(input);
+      if (input.action === "kill") throw new Error("Not your helper");
+      return "managed";
+    },
+    wait(spec) { calls.push(spec); return "parked"; },
+  });
+  assert.deepEqual(calls, [
+    { since: 2, limit: 5, seqs: [3, 5], status: true, channel: "checks" },
+    { action: "add", name: "review", n: 2, brief: "check", fork: "api", workspace: "branch", channels: ["checks"] },
+    { action: "channel", op: "subscribe", channel: "checks" },
+    { action: "kill", target: "peer" },
+    { mentions_only: true },
+  ]);
+  const logs = workers.transcript("api").join("\n");
+  assert.match(logs, /#3 checks[\s\S]*managed[\s\S]*Not your helper/);
+  assert.equal(logs.match(/Coordinator-only action/g)?.length, 2);
+  assert.equal(usage.length, 2);
+});
+
+test("RPC rejects identity injection and parameters mutated after Pi validation", async t => {
+  const { workers, signal } = setup(t);
+  let calls = 0;
+  const invalid = () => { calls++; return "unexpected"; };
+  await workers.run(worker, "invalid", signal, {
+    ...board, post: invalid, query: invalid, wait: invalid, manage: async () => invalid(),
+  });
+  assert.equal(calls, 0);
+  assert.equal(workers.transcript("api").join("\n").match(/Invalid swarm board request/g)?.length, 4);
+});
+
+test("removing a worker does not wait for or send late management replies", { timeout: 8_000 }, async t => {
+  const { workers, signal, usage } = setup(t);
+  let start!: () => void, reject!: (error: Error) => void;
+  const started = new Promise<void>(resolve => { start = resolve; });
+  const late = new Promise<string>((_, fail) => { reject = fail; });
+  const run = workers.run(worker, "delegate", signal, { ...board, manage() { start(); return late; } });
+  await Promise.race([started, run.then(() => assert.fail("did not wait for management"))]);
+  const stopped = assert.rejects(run, /abort/i);
+  await workers.remove(worker.name);
+  await stopped;
+  reject(new Error("late management response"));
+  assert.equal(usage.length, 1);
+  assert.doesNotMatch(workers.transcript(worker.name).join("\n"), /delegated|late management response/);
+});
+
+test("a helper launched via the board cannot shed its parent's read-only or isolated workspace limits", async t => {
+  const { workers, signal, cwd } = setup(t);
+  execFileSync("git", ["init", "-q"], { cwd });
+  writeFileSync(join(cwd, "tracked"), "project");
+  execFileSync("git", ["add", "tracked"], { cwd });
+  const parent = { ...worker, readOnly: true, workspace: "branch" as const };
+  const owner = JSON.parse((await workers.run(parent, "inspect", signal, board))!);
+  let child: { cwd: string; tools: string[] } | undefined;
+  const result = await workers.run(parent, "delegate", signal, { ...board, async manage(input) {
+    const helper = { ...worker, owner: worker.name, name: input.name!, brief: input.brief!,
+      workspace: input.workspace, readOnly: input.readOnly };
+    child = JSON.parse((await workers.run(helper, "inspect", signal, board))!);
+    return "added";
+  } });
+  assert.equal(result, "delegated");
+  assert.ok(child);
+  assert.deepEqual(child.tools, [...publicTools, "read"].sort());
+  assert.notEqual(owner.cwd, cwd);
+  assert.notEqual(child.cwd, cwd);
+  assert.notEqual(child.cwd, owner.cwd);
+  assert.equal(execFileSync("git", ["rev-parse", "--git-common-dir"], { cwd: child.cwd, encoding: "utf8" }).trim(), ".git");
+  assert.equal(readFileSync(join(child.cwd, "tracked"), "utf8"), "project");
+});
+
+test("only the coordinator can fork its saved active Pi context; worker wakes never refork it", async t => {
+  const { workers, options, ctx, cwd, agent, signal, usage } = setup(t);
+  const child = { ...worker, forkFrom: "coordinator", readOnly: true };
+  const unsaved = { ...child, name: "unsaved" };
+  await assert.rejects(workers.run(unsaved, "inspect", signal, board), /saved Pi conversation/);
+  const sm = SessionManager.create(cwd, join(agent, "sessions"));
+  const user = (content: string) => sm.appendMessage({ role: "user", content, timestamp: Date.now() });
+  const base = user("draft to replace");
+  user("abandoned branch");
+  sm.branch(base);
+  sm.appendContextEdit(base, { content: "selected conversation" });
+  sm.appendMessage({ role: "bashExecution", command: "hidden command", output: "hidden output", exitCode: 0, cancelled: false,
+    truncated: false, excludeFromContext: true, timestamp: Date.now() });
+  sm.appendCustomEntry("unrelated", "extension data");
+  sm.appendCustomMessageEntry("visible", "current task", true, { secret: "private details" });
+  const source = sm.getSessionFile()!;
+  const original = readFileSync(source, "utf8");
+  const live = new Workers({ ...ctx, sessionManager: sm }, options);
+  t.after(() => live.dispose());
+  await assert.rejects(live.run(unsaved, "retry", signal, board), /fresh fork/);
+  await assert.rejects(live.run({ ...child, owner: "peer" }, "inspect", signal, board), /cannot fork/);
+  await assert.rejects(live.run({ ...child, forkFrom: source }, "inspect", signal, board), /Invalid worker/);
+  const info = JSON.parse((await live.run(child, "inspect", signal, board))!);
+  assert.equal(info.identity, true);
+  assert.deepEqual(info.tools, [...publicTools, "read"].sort());
+  assert.match(info.requests.join("\n"), /selected conversation[\s\S]*current task/);
+  assert.equal(readFileSync(source, "utf8"), original);
+  user("subsequent coordinator secret");
+  const resumed = await live.run(child, "resume", signal, board);
+  assert.equal(JSON.parse(resumed!).requests.length, 4);
+  const file = SessionManager.findById(cwd, `${options.id}-api-worker`, join(agent, "swarm", options.id, "api"))!;
+  assert.equal(SessionManager.open(file).getHeader()?.parentSession, source);
+  assert.doesNotMatch(readFileSync(file, "utf8"), /extension data|private details|hidden command|draft to replace|abandoned branch|subsequent coordinator secret/);
+  assert.equal(usage.length, 2);
+});
+
+test("isolated coordinator forks exclude follow-ups arriving during workspace setup", async t => {
+  const { options, ctx, cwd, agent, signal } = setup(t);
+  const sm = SessionManager.create(cwd, join(agent, "sessions"));
+  sm.appendMessage({ role: "user", content: "delegated context", timestamp: Date.now() });
+  const live = new Workers({ ...ctx, sessionManager: sm }, options);
+  t.after(() => live.dispose());
+  const child = { ...worker, forkFrom: "coordinator", workspace: "share" as const };
+  const pending = live.run(child, "inspect", signal, board);
+  sm.appendMessage({ role: "user", content: "private concurrent follow-up", timestamp: Date.now() });
+  const info = JSON.parse((await pending)!);
+  assert.notEqual(info.cwd, cwd);
+  assert.match(info.requests.join("\n"), /delegated context/);
+  assert.doesNotMatch(info.requests.join("\n"), /private concurrent follow-up/);
+  assert.doesNotMatch(live.transcript(worker.name).join("\n"), /private concurrent follow-up/);
+  await live.dispose();
+
+  const restored = new Workers({ ...ctx, sessionManager: SessionManager.open(sm.getSessionFile()!) }, options);
+  t.after(() => restored.dispose());
+  const resumed = JSON.parse((await restored.run(child, "resume", signal, board))!);
+  assert.equal(resumed.cwd, info.cwd);
+  assert.deepEqual(resumed.requests.slice(0, -1), info.requests);
+  assert.doesNotMatch(restored.transcript(child.name).join("\n"), /private concurrent follow-up/);
+});
+
+test("failed isolation cannot turn a retry or reload into a later coordinator fork", async t => {
+  const { options, ctx, cwd, agent, signal, usage } = setup(t);
+  const sm = SessionManager.create(cwd, join(agent, "sessions"));
+  sm.appendMessage({ role: "user", content: "delegated context", timestamp: Date.now() });
+  const live = new Workers({ ...ctx, sessionManager: sm }, options);
+  t.after(() => live.dispose());
+  const child = { ...worker, forkFrom: "coordinator", workspace: "share" as const };
+  const unsafe = join(cwd, "escape");
+  symlinkSync(agent, unsafe);
+  await assert.rejects(live.run(child, "inspect", signal, board), /Link leaves workspace/);
+  rmSync(unsafe);
+  sm.appendMessage({ role: "user", content: "private while paused", timestamp: Date.now() });
+  await assert.rejects(live.run(child, "retry", signal, board), /fresh fork.*new name/);
+  await live.dispose();
+
+  const restored = new Workers({ ...ctx, sessionManager: SessionManager.open(sm.getSessionFile()!) }, options);
+  t.after(() => restored.dispose());
+  await assert.rejects(restored.run({ ...child, model: "faux/family/second" }, "retry", signal, board), /fresh fork/);
+  assert.deepEqual(restored.transcript(child.name), []);
+  assert.equal(usage.length, 0);
+});
+
+test("early launch failures and cancellation consume the fork without recording private context", async t => {
+  const { options, ctx, cwd, agent, controller, signal, usage } = setup(t);
+  const sm = SessionManager.create(cwd, join(agent, "sessions"));
+  sm.appendMessage({ role: "user", content: "original private context", timestamp: Date.now() });
+  const project = { ...ctx, sessionManager: sm };
+  const live = new Workers(project, options);
+  t.after(() => live.dispose());
+  const fork = { ...worker, forkFrom: "coordinator" };
+  const unavailable = { ...fork, name: "unavailable" };
+  await assert.rejects(live.run({ ...unavailable, model: "faux/missing" }, "inspect", signal, board), /Unavailable worker model/);
+  const denied = { ...fork, name: "denied" };
+  project.isProjectTrusted = () => true;
+  await assert.rejects(live.run(denied, "inspect", signal, board), /resources differ/);
+  project.isProjectTrusted = ctx.isProjectTrusted;
+  const cancelled = { ...fork, name: "cancelled" };
+  await assert.rejects(live.run(cancelled, "inspect", AbortSignal.abort(), board), /abort/i);
+  const interrupted = { ...fork, workspace: "share" as const };
+  const pending = live.run(interrupted, "inspect", signal, board);
+  controller.abort();
+  await assert.rejects(pending, /abort/i);
+  await live.dispose();
+
+  sm.appendMessage({ role: "user", content: "new private message", timestamp: Date.now() });
+  const restored = new Workers({ ...ctx, sessionManager: SessionManager.open(sm.getSessionFile()!) }, options);
+  t.after(() => restored.dispose());
+  for (const child of [unavailable, denied, cancelled, interrupted]) {
+    await assert.rejects(restored.run(child, "retry", new AbortController().signal, board), /fresh fork/);
+    assert.deepEqual(restored.transcript(child.name), []);
+  }
+  assert.equal(usage.length, 0);
+  for (const entry of readdirSync(join(agent, "swarm", options.id), { recursive: true, withFileTypes: true })) {
+    if (entry.isFile()) assert.equal(readFileSync(join(entry.parentPath, entry.name)).length, 0);
+  }
+});
+
 test("a killed worker can be forked into a read-only isolated verifier with a separate recording", async t => {
   const { workers, signal, cwd, notifications } = setup(t);
   mkdirSync(join(cwd, ".pi/extensions"), { recursive: true });
@@ -78,7 +333,7 @@ test("a killed worker can be forked into a read-only isolated verifier with a se
   assert.equal(first.cwd, cwd);
   assert.equal(first.trusted, false);
   assert.equal(first.thinking, "high");
-  assert.deepEqual(first.tools, ["bash", "edit", "post_board", "read", "read_board", "status", "swarm_wait"]);
+  assert.deepEqual(first.tools, [...publicTools, "bash", "edit", "read"].sort());
   await workers.remove(worker.name);
   const child = { ...worker, role: "verifier" as const, name: "check", forkFrom: "api", readOnly: true, isolated: true };
   const next = JSON.parse((await workers.run(child, "verify", signal, board))!);
@@ -86,7 +341,7 @@ test("a killed worker can be forked into a read-only isolated verifier with a se
   assert.equal(next.requests.length, 2);
   assert.match(next.requests[0], /not-a-command/);
   assert.notEqual(next.cwd, cwd);
-  assert.deepEqual(next.tools, ["post_board", "read", "read_board", "status", "swarm_wait"]);
+  assert.deepEqual(next.tools, [...publicTools, "read"].sort());
   assert.doesNotMatch(workers.transcript("api").join("\n"), /verify/);
   writeFileSync(join(next.cwd, "unlanded"), "keep me");
   const resumed = JSON.parse((await workers.run(child, "again", signal, board))!);
@@ -117,7 +372,7 @@ test("retain trusted project hooks and CLI-only extensions without granting addi
   const cliOnly = new Workers(ctx, { ...options, policy: capturePolicy(ctx), tools: [] });
   t.after(() => cliOnly.dispose());
   const result = JSON.parse((await cliOnly.run({ ...worker, name: "cli" }, "inspect", signal, board))!);
-  assert.deepEqual(result.tools, ["post_board", "read_board", "status", "swarm_wait"]);
+  assert.deepEqual(result.tools, publicTools);
 });
 
 test("explicit -e packages in empty projects and trusted local installs work without relocation", async t => {
