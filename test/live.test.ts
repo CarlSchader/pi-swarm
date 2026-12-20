@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { EventEmitter, on, once } from "node:events";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { json } from "node:stream/consumers";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
@@ -24,7 +24,7 @@ test("/swarm: cancellation, parked follow-ups, helper, saved Pi resume, privacy 
 }, async t => {
   const server = createServer();
   const requests = on(server, "request", { signal: t.signal });
-  const home = mkdtempSync(join(tmpdir(), "pi-swarm-live-"));
+  const home = realpathSync(mkdtempSync(join(tmpdir(), "pi-swarm-live-")));
   let stop: (() => Promise<void>) | undefined;
   t.after(async () => {
     server.close();
@@ -270,6 +270,10 @@ test("/swarm: cancellation, parked follow-ups, helper, saved Pi resume, privacy 
     // board cannot start workers, switch tools or forward the private text to Pi.
     const saved = await rpc({ type: "get_state" });
     assert.ok(saved.sessionFile);
+    // A worker shutdown can stage the coordinator for backup before Pi reloads.
+    const mirror = join(home, ".local/state/agent-session-sync/stage/pi", relative(join(agent, "sessions"), saved.sessionFile));
+    mkdirSync(dirname(mirror), { recursive: true, mode: 0o700 });
+    linkSync(saved.sessionFile, mirror);
     assert.equal((await rpc({ type: "switch_session", sessionPath: saved.sessionFile })).cancelled, false);
     await handled("@author private-undelivered");
     assert.match(notices.at(-1)!, /not sent.*\/swarm resume/i);
