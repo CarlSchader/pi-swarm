@@ -7,7 +7,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { Value } from "typebox/value";
 import { manageSchema, postSchema, readSchema, waitSchema } from "./schemas.ts";
-import type { BoardTools } from "./types.ts";
+import type { BoardTools, WaitSpec } from "./types.ts";
 import { workspaceEnv } from "./workspace.ts";
 
 export type UsageRecord = Parameters<ExtensionAPI["appendUsage"]>[0];
@@ -38,7 +38,7 @@ export function visibleText(message: Extract<AgentMessage, { role: "assistant" |
 
 // Revalidate at the process boundary: a Pi extension can mutate tool input
 // after Pi's schema check. Authority comes only from the bound BoardTools.
-async function exchange(board: BoardTools, data?: string) {
+async function exchange(board: BoardTools, data: string | undefined, requestWait: (spec: WaitSpec) => void) {
   try {
     const { method, ...args } = JSON.parse(data ?? "");
     let text: string;
@@ -51,9 +51,10 @@ async function exchange(board: BoardTools, data?: string) {
     } else if (method === "status" && !Object.keys(args).length) {
       text = board.status();
     } else if (method === "wait" && Value.Check(waitSchema, args)) {
-      if (board.wait) text = board.wait(args);
-      else if (args.since !== undefined || args.mentions_only === false) throw new Error("Custom waits unavailable");
-      else text = "Waiting for the next delivery.";
+      if (args.since !== undefined && !Number.isSafeInteger(args.since)) throw new Error("Invalid wait post number");
+      if (!board.wait && (args.since !== undefined || args.mentions_only === false)) throw new Error("Custom waits unavailable");
+      requestWait(args);
+      text = "Wait requested at the end of this turn.";
     } else if (method === "manage" && Value.Check(manageSchema, args)) {
       if (!board.manage) throw new Error("Worker management unavailable");
       if (args.action === "title" || args.action === "finish") throw new Error("Coordinator-only action");
@@ -85,6 +86,7 @@ export function runPi(run: Invocation): Promise<string | undefined> {
     let stopping = false;
     let failure: Error | undefined;
     let last: AssistantMessage | undefined;
+    let pendingWait: WaitSpec | undefined;
     let stderr = "";
     let partial = "";
     let timer = setTimeout(() => stop(new Error("Pi worker startup timed out")), 60_000);
@@ -140,7 +142,7 @@ export function runPi(run: Invocation): Promise<string | undefined> {
             ready = true;
           } else if (event.method === "input" && event.title === bridge) {
             if (!prompted) return stop(new Error("Unexpected startup board request"));
-            void exchange(run.board, event.placeholder).then(value => {
+            void exchange(run.board, event.placeholder, spec => { pendingWait = spec; }).then(value => {
               if (!signal.aborted && !stopping && !drain) send({ type: "extension_ui_response", id: event.id, value });
             }).catch(stop);
           } else if ("title" in event && event.method !== "setTitle") {
@@ -150,6 +152,11 @@ export function runPi(run: Invocation): Promise<string | undefined> {
           }
           break;
         case "extension_error": return stop(new Error(`Pi extension error: ${event.error}`));
+        case "turn_start":
+          // A failed sibling tool or an extension continuation can override
+          // terminate. A wait from that batch must not suppress a later reply.
+          pendingWait = undefined;
+          break;
         case "message_end": {
           const m = event.message;
           if (m.role === "assistant") last = m;
@@ -177,6 +184,7 @@ export function runPi(run: Invocation): Promise<string | undefined> {
             return stop(new Error(last.errorMessage || (event.aborted ? "Pi worker aborted" : "Pi worker failed")));
           }
           if (last.stopReason === "length") return stop(new Error("Pi worker hit the output token limit"));
+          if (pendingWait) run.board.wait?.(pendingWait);
           stop();
       }
     }

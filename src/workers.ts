@@ -61,7 +61,7 @@ function sessionFile(dir: string) {
 // CLI --fork copies the entire session file, including abandoned branches,
 // extension state and the coordinator's loadout. Fork only the active, edited
 // conversation from Pi itself. No board-provided value is a session path.
-function forkCoordinator(ctx: ExtensionContext, cwd: string, dir: string, id: string) {
+function captureCoordinator(ctx: ExtensionContext) {
   const parentSession = ctx.sessionManager?.getSessionFile();
   const stat = parentSession && lstatSync(parentSession, { throwIfNoEntry: false });
   if (!parentSession || !stat || !stat.isFile() || stat.nlink !== 1) {
@@ -71,8 +71,12 @@ function forkCoordinator(ctx: ExtensionContext, cwd: string, dir: string, id: st
   const last = messages.at(-1);
   // The add call itself has no tool result yet and belongs to the lead.
   if (last?.role === "assistant" && last.content.some(part => part.type === "toolCall")) messages.pop();
-  const child = SessionManager.create(cwd, dir, { id, parentSession });
-  for (const message of messages) {
+  return { parentSession, messages: structuredClone(messages) };
+}
+
+function forkCoordinator(snapshot: ReturnType<typeof captureCoordinator>, cwd: string, dir: string, id: string) {
+  const child = SessionManager.create(cwd, dir, { id, parentSession: snapshot.parentSession });
+  for (const message of snapshot.messages) {
     if (message.role === "compactionSummary" || message.role === "branchSummary") {
       child.appendMessage({ role: "user", content: `Earlier conversation summary: ${message.summary}`, timestamp: message.timestamp });
     } else if (message.role === "custom") {
@@ -207,11 +211,13 @@ export class Workers {
       if (!recording) throw new Error(`No conversation recorded for @${forkFrom}`);
       args.push("--fork", recording);
     }
+    // Freeze the delegation boundary before workspace setup can yield to a follow-up.
+    const snapshot = !file && forkFrom === "coordinator" ? captureCoordinator(this.ctx) : undefined;
     const cwd = workspace === "inherit" ? this.ctx.cwd : await isolate(this.ctx.cwd, dir, signal, workspace);
     signal.throwIfAborted();
     const launch = policy(this.ctx, cwd);
     if (file && SessionManager.findById(cwd, sessionId, dir) !== file) throw new Error("Worker session does not match this workspace");
-    if (!file && forkFrom === "coordinator") recording = forkCoordinator(this.ctx, cwd, dir, sessionId);
+    if (snapshot) recording = forkCoordinator(snapshot, cwd, dir, sessionId);
     if (!this.logs.has(name)) this.logs.set(name, recording ? history(recording) : []);
     const assignment = [
       `Swarm delivery to @${name} (${role}). Public brief from @${owner}${file ? " (context only, do not repeat completed work)" : ""}: ${JSON.stringify(member.brief)}`,

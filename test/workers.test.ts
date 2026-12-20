@@ -7,6 +7,7 @@ import { join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
 import { SessionManager, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Value } from "typebox/value";
+import { Swarm } from "../src/engine.ts";
 import { manageSchema } from "../src/schemas.ts";
 import type { BoardTools, Member } from "../src/types.ts";
 import type { UsageRecord } from "../src/worker-rpc.ts";
@@ -100,13 +101,34 @@ test("a public report followed by wait parks in one Pi turn, but a failed report
   const logs = workers.transcript("check").join("\n");
   assert.match(logs, /Public brief from @api/);
   assert.match(logs, /Subscribed channels.*checks/);
-  assert.match(logs, /swarm_wait returned: parked/);
+  assert.match(logs, /swarm_wait returned: Wait requested/);
+  calls.length = 0;
   const failed = await workers.run(helper, "report", signal, {
     ...tools, post() { throw new Error("archived channel"); },
   });
   assert.equal(failed, "follow-up after failed report");
+  assert.deepEqual(calls, [], "a continued turn must not register its earlier wait");
   assert.equal(usage.length, 3);
   assert.match(workers.transcript("check").join("\n"), /context only, do not repeat completed work[\s\S]*archived channel/);
+});
+
+test("failed post + wait still delivers the subsequent plain-text answer to the coordinator", { timeout: 8_000 }, async t => {
+  const { workers } = setup(t);
+  const state = Swarm.initial("check", worker.model);
+  let settled!: () => void;
+  const done = new Promise<void>(resolve => { settled = resolve; });
+  const swarm = new Swarm(state, {
+    run: (member, _prompt, signal, tools) => workers.run(member, "report", signal, {
+      ...tools, post() { throw new Error("archived channel"); },
+    }),
+    changed: () => { if (state.members.some(m => m.name === worker.name && m.state !== "working")) settled(); },
+    wake() {}, notify() {},
+  });
+  t.after(() => swarm.dispose());
+  swarm.add({ name: worker.name, brief: worker.brief });
+  await done;
+  assert.equal(state.members.find(m => m.name === worker.name)?.wait, undefined);
+  assert.equal(state.posts.at(-1)?.text, "@coordinator follow-up after failed report");
 });
 
 test("Pi forwards rich board queries and asynchronous helper actions to the caller-bound board", async t => {
@@ -217,6 +239,21 @@ test("only the coordinator can fork its saved active Pi context; worker wakes ne
   assert.equal(SessionManager.open(file).getHeader()?.parentSession, source);
   assert.doesNotMatch(readFileSync(file, "utf8"), /extension data|private details|hidden command|draft to replace|abandoned branch|subsequent coordinator secret/);
   assert.equal(usage.length, 2);
+});
+
+test("isolated coordinator forks exclude follow-ups arriving during workspace setup", async t => {
+  const { options, ctx, cwd, agent, signal } = setup(t);
+  const sm = SessionManager.create(cwd, join(agent, "sessions"));
+  sm.appendMessage({ role: "user", content: "delegated context", timestamp: Date.now() });
+  const live = new Workers({ ...ctx, sessionManager: sm }, options);
+  t.after(() => live.dispose());
+  const pending = live.run({ ...worker, forkFrom: "coordinator", workspace: "share" }, "inspect", signal, board);
+  sm.appendMessage({ role: "user", content: "private concurrent follow-up", timestamp: Date.now() });
+  const info = JSON.parse((await pending)!);
+  assert.notEqual(info.cwd, cwd);
+  assert.match(info.requests.join("\n"), /delegated context/);
+  assert.doesNotMatch(info.requests.join("\n"), /private concurrent follow-up/);
+  assert.doesNotMatch(live.transcript(worker.name).join("\n"), /private concurrent follow-up/);
 });
 
 test("a killed worker can be forked into a read-only isolated verifier with a separate recording", async t => {
