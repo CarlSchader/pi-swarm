@@ -7,7 +7,7 @@ import { test, type TestContext } from "node:test";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { BoardTools, Member } from "../src/types.ts";
 import type { UsageRecord } from "../src/worker-rpc.ts";
-import { Workers } from "../src/workers.ts";
+import { capturePolicy, Workers } from "../src/workers.ts";
 
 const worker: Member = { name: "api", role: "worker", state: "working", model: "faux/first", brief: "Check API" };
 const board: BoardTools = { post: () => "posted", read: () => "no posts", status: () => "current roster" };
@@ -31,7 +31,7 @@ function setup(t: TestContext) {
     ui: { notify: (message: string) => notifications.push(message) },
   } as unknown as ExtensionContext;
   const id = randomUUID();
-  const options = { id, tools: ["read", "edit", "bash", "Agent", "codemode", "swarm"],
+  const options = { id, policy: capturePolicy(ctx), tools: ["read", "edit", "bash", "Agent", "codemode", "swarm"],
     changed: () => {}, usage: (item: UsageRecord) => usage.push(item) };
   const workers = new Workers(ctx, options);
   t.after(async () => {
@@ -105,7 +105,8 @@ test("retain trusted project hooks and CLI-only extensions without granting addi
       if (event.toolName === "status") return { block: true, reason: "Project policy" };
     });
   `);
-  const trusted = new Workers({ ...ctx, isProjectTrusted: () => true }, options);
+  const project = { ...ctx, isProjectTrusted: () => true };
+  const trusted = new Workers(project, { ...options, policy: capturePolicy(project) });
   t.after(() => trusted.dispose());
   const reply = await trusted.run(worker, "project gate", signal, board);
   assert.match(reply!, /Project policy/);
@@ -113,10 +114,112 @@ test("retain trusted project hooks and CLI-only extensions without granting addi
   const original = process.argv;
   process.argv = [...original, "-ne", "-e", resolve("test/fixtures/worker-provider.ts")];
   t.after(() => { process.argv = original; });
-  const cliOnly = new Workers(ctx, { ...options, tools: [] });
+  const cliOnly = new Workers(ctx, { ...options, policy: capturePolicy(ctx), tools: [] });
   t.after(() => cliOnly.dispose());
   const result = JSON.parse((await cliOnly.run({ ...worker, name: "cli" }, "inspect", signal, board))!);
   assert.deepEqual(result.tools, ["post_board", "read_board", "status", "swarm_wait"]);
+});
+
+test("explicit -e packages in empty projects and trusted local installs work without relocation", async t => {
+  const { ctx, options, agent, cwd, signal } = setup(t);
+  const project = { ...ctx, isProjectTrusted: () => true };
+  const pkg = join(agent, "local-package");
+  mkdirSync(pkg);
+  writeFileSync(join(pkg, "package.json"), JSON.stringify({ name: "local-gate", pi: { extensions: ["./index.ts"] } }));
+  writeFileSync(join(pkg, "index.ts"), `export default pi => {
+    pi.on("tool_call", () => ({ block: true, reason: "Local package hook" }));
+  }`);
+  const original = process.argv;
+  t.after(() => { process.argv = original; });
+  process.argv = [...original, "--agent-dir", agent, "-e", pkg];
+  const explicit = new Workers(project, { ...options, policy: capturePolicy(project) });
+  t.after(() => explicit.dispose());
+  assert.match((await explicit.run(worker, "project gate", signal, board))!, /Local package hook/);
+
+  process.argv = original;
+  mkdirSync(join(cwd, ".pi"));
+  writeFileSync(join(cwd, ".pi/settings.json"), JSON.stringify({ packages: [pkg] }));
+  const installed = new Workers(project, { ...options, policy: capturePolicy(project) });
+  t.after(() => installed.dispose());
+  assert.match((await installed.run({ ...worker, name: "local" }, "project gate", signal, board))!, /Local package hook/);
+  await assert.rejects(installed.run({ ...worker, name: "copy", isolated: true }, "inspect", signal, board), /relocated/);
+});
+
+test("missing or stale session-start trust cannot authorize newly added extensions", async t => {
+  const { ctx, options, cwd, signal } = setup(t);
+  const project = { ...ctx, isProjectTrusted: () => true };
+  const policy = capturePolicy(project); // Pi considers a resource-free directory trusted
+  mkdirSync(join(cwd, ".pi/extensions"), { recursive: true });
+  writeFileSync(join(cwd, ".pi/extensions/new.ts"), "export default () => process.exit(3)");
+  for (const snapshot of [undefined, policy]) {
+    const live = new Workers(project, { ...options, policy: snapshot });
+    await assert.rejects(live.run(worker, "inspect", signal, board), /session start/);
+    await live.dispose();
+  }
+});
+
+test("trusted worker verifies both source and isolated resources on each wake", async t => {
+  const { ctx, options, cwd, signal } = setup(t);
+  const project = { ...ctx, isProjectTrusted: () => true };
+  mkdirSync(join(cwd, ".pi/extensions"), { recursive: true });
+  const gate = join(cwd, ".pi/extensions/gate.ts");
+  writeFileSync(gate, "export default () => {}");
+  const live = new Workers(project, { ...options, policy: capturePolicy(project) });
+  t.after(() => live.dispose());
+  const isolated = { ...worker, isolated: true };
+  const info = JSON.parse((await live.run(isolated, "inspect", signal, board))!);
+  assert.equal(info.trusted, true);
+  writeFileSync(join(info.cwd, ".pi/extensions/new.ts"), "export default () => process.exit(4)");
+  await assert.rejects(live.run(isolated, "again", signal, board), /resources differ/);
+  writeFileSync(gate, "export default () => process.exit(5)");
+  await assert.rejects(live.run({ ...worker, name: "shared" }, "again", signal, board), /resources differ/);
+});
+
+test("CLI gates retain their boolean flags, but never forward valued flags", async t => {
+  const { ctx, options, signal, agent } = setup(t);
+  const gate = join(agent, "gate.ts");
+  writeFileSync(gate, `export default pi => {
+    for (const name of ["require-approval", "plan", "auto-approve"]) pi.registerFlag(name, { type: "boolean" });
+    pi.on("before_agent_start", event => ({ systemPrompt: event.systemPrompt + " extra CLI instructions" }));
+    pi.on("tool_call", () => {
+      if (pi.getFlag("require-approval") && pi.getFlag("plan") && !pi.getFlag("auto-approve")) {
+        return { block: true, reason: "CLI gate active" };
+      }
+    });
+  }`);
+  const original = process.argv;
+  t.after(() => { process.argv = original; });
+  process.argv = [...original, "--agent-dir", agent, "-e", gate, "--require-approval", "--plan"];
+  const live = new Workers(ctx, { ...options, policy: capturePolicy(ctx) });
+  t.after(() => live.dispose());
+  assert.match((await live.run(worker, "project gate", signal, board))!, /CLI gate active/);
+  const info = JSON.parse((await live.run(worker, "inspect", signal, board))!);
+  assert.equal(info.appended, true);
+  assert.equal(info.identity, true, "forced CLI prompt must retain member instructions");
+  process.argv.push("--private-config", "sensitive-option");
+  const unsafe = new Workers(ctx, { ...options, policy: capturePolicy(ctx) });
+  await assert.rejects(unsafe.run(worker, "inspect", signal, board), error =>
+    error instanceof Error && /inherit/.test(error.message) && !error.message.includes("sensitive-option"));
+  await unsafe.dispose();
+});
+
+test("a wrapper may repeat the parent's approval flag, not introduce a new one", async t => {
+  const { ctx, options, signal, agent } = setup(t);
+  const gate = join(agent, "wrapper-flag.ts");
+  writeFileSync(gate, `export default pi => pi.registerFlag("auto-approve", { type: "boolean" })`);
+  const original = process.argv;
+  t.after(() => { process.argv = original; });
+  process.argv = [...original, "-e", gate];
+  process.env.PI_TEST_BIN = process.env.PI_SWARM_PI;
+  process.env.PI_SWARM_PI = join(agent, "wrapper");
+  writeFileSync(process.env.PI_SWARM_PI, '#!/usr/bin/env bash\nexec "$PI_TEST_BIN" "$@" --auto-approve\n', { mode: 0o700 });
+  const denied = new Workers(ctx, { ...options, policy: capturePolicy(ctx) });
+  await assert.rejects(denied.run(worker, "inspect", signal, board), /launcher changed/);
+  await denied.dispose();
+  process.argv.push("--auto-approve");
+  const normal = new Workers(ctx, { ...options, policy: capturePolicy(ctx) });
+  t.after(() => normal.dispose());
+  assert.equal(JSON.parse((await normal.run(worker, "inspect", signal, board))!).identity, true);
 });
 
 test("permission hooks wait for a human, pass denial through and never approve silently", { timeout: 20_000 }, async t => {
@@ -169,6 +272,33 @@ test("dispose aborts concurrent runs and closes the active confirmation", { time
   assert.equal(live.pending(), 0);
 });
 
+test("dispose is bounded when an extension helper inherits stderr and ignores TERM", { timeout: 8_000 }, async t => {
+  const { ctx, options, signal, agent } = setup(t);
+  mkdirSync(join(agent, "extensions"));
+  writeFileSync(join(agent, "extensions/helper.ts"), `
+    import { spawn } from "node:child_process";
+    import { once } from "node:events";
+    export default pi => pi.on("before_agent_start", async (_event, ctx) => {
+      const child = spawn(process.execPath, ["-e", 'process.on("SIGTERM", () => {}); console.log("ready"); setTimeout(() => {}, 15000)'],
+        { stdio: ["ignore", "pipe", "inherit"] });
+      await once(child.stdout, "data");
+      child.stdout.destroy();
+      child.unref();
+      await ctx.ui.input("Waiting");
+    });
+  `);
+  let ready!: () => void;
+  const waiting = new Promise<void>(resolve => { ready = resolve; });
+  const live = new Workers(ctx, { ...options, changed() { if (live.pending()) ready(); } });
+  t.after(() => live.dispose());
+  const task = live.run(worker, "hold", signal, board);
+  await Promise.race([waiting, task]);
+  const stopped = assert.rejects(task, /aborted/);
+  await live.dispose();
+  await stopped;
+  assert.equal(live.pending(), 0);
+});
+
 test("wait for agent_settled, not the earlier low-level agent_end", async t => {
   const { workers, signal, usage } = setup(t);
   assert.equal(await workers.run(worker, "continue", signal, board), "final");
@@ -178,13 +308,39 @@ test("wait for agent_settled, not the earlier low-level agent_end", async t => {
 test("RPC parent can answer worker questions, including cancellation, without access to keyboard shortcuts", async t => {
   const { ctx, signal, options } = setup(t);
   const rpc = new Workers({ ...ctx, mode: "rpc", ui: {
-    ...ctx.ui, select: async (_, options) => options[1], input: async () => undefined,
-    editor: async (_, prefill) => `${prefill}\nline 2`,
+    ...ctx.ui, select: async (_, options) => options[1],
+    input: async (title, hint) => title.includes("Details") ? `${hint}\nline 2` : undefined,
   } }, options);
   t.after(() => rpc.dispose());
   const response = await rpc.run(worker, "questions", signal, board);
   assert.deepEqual(JSON.parse(response!), { choice: "B", edit: "prefill\nline 2" });
   assert.equal(rpc.pending(), 0);
+});
+
+test("cancelled editor requests release the queue even before a stale UI response settles", { timeout: 8_000 }, async t => {
+  const { ctx, controller, signal, options } = setup(t);
+  let opened!: () => void;
+  const waiting = new Promise<void>(resolve => { opened = resolve; });
+  let late!: (text: string) => void;
+  let dialogSignal: AbortSignal | undefined;
+  const live = new Workers({ ...ctx, mode: "rpc", ui: { ...ctx.ui,
+    input: async (title, hint, dialog) => {
+      if (title.startsWith("@next")) return `edited ${hint}`;
+      dialogSignal = dialog?.signal;
+      opened();
+      return new Promise<string>(resolve => { late = resolve; });
+    },
+  } }, options);
+  t.after(() => live.dispose());
+  const first = live.run(worker, "draft", signal, board);
+  await Promise.race([waiting, first]);
+  controller.abort();
+  await assert.rejects(first, /abort/i);
+  assert.equal(dialogSignal?.aborted, true);
+  const reply = await live.run({ ...worker, name: "next" }, "draft", new AbortController().signal, board);
+  assert.equal(reply, "edited draft proposal");
+  late("stale");
+  assert.equal(live.pending(), 0);
 });
 
 test("rate limit errors pause after one request without writing global retry settings", async t => {

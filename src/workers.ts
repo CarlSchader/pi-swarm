@@ -1,18 +1,22 @@
-import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, realpathSync } from "node:fs";
+import { closeSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import {
-  CONFIG_DIR_NAME, getAgentDir, hasTrustRequiringProjectResources, parseArgs, SessionManager,
-  type ExtensionContext, type RpcExtensionUIResponse,
+  getAgentDir, SessionManager, type ExtensionContext, type RpcExtensionUIResponse,
 } from "@earendil-works/pi-coding-agent";
 import { boardTools } from "./member.ts";
 import type { BoardTools, Member } from "./types.ts";
 import { runPi, visibleText, type Dialog, type UsageRecord } from "./worker-rpc.ts";
+import type { WorkerPolicy } from "./worker-policy.ts";
 import { discard, isolate } from "./workspace.ts";
+
+export { capturePolicy, type WorkerPolicy } from "./worker-policy.ts";
 
 interface Options {
   id: string;
+  /** Capture once at coordinator session_start, not when /swarm is invoked. */
+  policy?: WorkerPolicy;
   tools: string[];
   usage: (record: UsageRecord) => void;
   changed: () => void;
@@ -95,28 +99,14 @@ function safe(text: string) {
   return text.replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, c => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
 }
 
-function resourceFlags() {
-  // Keep CLI-only permission extensions as well as Pi's normal discovery.
-  const parent = parseArgs(process.argv.slice(2));
-  const args = ["--no-mcp", "--agent-dir", resolve(getAgentDir())];
-  if (parent.noExtensions) args.push("--no-extensions");
-  if (parent.noContextFiles) args.push("--no-context-files");
-  if (parent.noSkills) args.push("--no-skills");
-  for (const path of parent.extensions ?? []) {
-    args.push("-e", /^(?:builtin:|npm:|git:|https?:|~\/)/.test(path) ? path : resolve(path));
-  }
-  return [...args, "-e", memberExtension];
-}
-
 export class Workers {
   private readonly ctx: ExtensionContext;
   private readonly options: Options;
-  private readonly trusted: boolean;
   private readonly running = new Map<string, { controller: AbortController; done: Promise<string | undefined> }>();
   private readonly removed = new Map<string, Promise<void>>();
   private readonly logs = new Map<string, string[]>();
   private readonly questions = new Set<Question>();
-  private answering = false;
+  private answering?: Question;
   private disposed = false;
 
   constructor(ctx: ExtensionContext, options: Options) {
@@ -125,9 +115,6 @@ export class Workers {
     }
     this.ctx = ctx;
     this.options = { ...options, tools: [...options.tools] };
-    // Pi also reports a folder with no project resources as trusted. Do not
-    // automatically approve resources added later by a worker in that case.
-    this.trusted = hasTrustRequiringProjectResources(ctx.cwd) && ctx.isProjectTrusted();
   }
 
   async run(member: Member, prompt: string, signal: AbortSignal, tools: BoardTools): Promise<string | undefined> {
@@ -162,14 +149,14 @@ export class Workers {
     }
     const core = readOnly ? ["read", "grep", "find", "ls"] : ["read", "grep", "find", "ls", "edit", "write", "bash", "powershell"];
     const tools = [...core.filter(tool => this.options.tools.includes(tool)), ...boardTools];
-    const id = this.options.id;
+    const { id, policy } = this.options;
+    if (!policy) throw new Error("Missing worker policy from session start");
     const sessionId = `${id}-${name}-worker`;
     const dir = directory(id, name, true)!;
     const file = sessionFile(dir);
     const args = [
       "--mode", "rpc", "--session-dir", dir, "--session-id", sessionId,
       "--provider", provider, "--model", modelId, "--tools", tools.join(","),
-      this.trusted && this.ctx.isProjectTrusted() ? "--approve" : "--no-approve", ...resourceFlags(),
     ];
     if (thinkingLevel) args.push("--thinking", thinkingLevel);
     let recording = file;
@@ -181,15 +168,6 @@ export class Workers {
     }
     const cwd = isolated ? await isolate(this.ctx.cwd, dir, signal) : this.ctx.cwd;
     signal.throwIfAborted();
-    if (isolated && this.trusted) {
-      // An ignored .pi directory may contain the project's permission gates.
-      for (const path of ["settings.json", "extensions"]) {
-        const resource = join(CONFIG_DIR_NAME, path);
-        if (existsSync(join(this.ctx.cwd, resource)) && !existsSync(join(cwd, resource))) {
-          throw new Error(`Isolation omitted trusted ${resource}; use the shared workspace to retain project hooks`);
-        }
-      }
-    }
     if (file && SessionManager.findById(cwd, sessionId, dir) !== file) throw new Error("Worker session does not match this workspace");
     if (!this.logs.has(name)) this.logs.set(name, recording ? history(recording) : []);
     const assignment = [
@@ -200,8 +178,10 @@ export class Workers {
       isolated && `Independent working copy: ${cwd}. Keep edits here. Report the path and how to integrate changes; coordinate landing before removal.`,
       prompt,
     ].filter(Boolean).join("\n");
+    const launch = policy(this.ctx, cwd);
+    args.push(...launch.args, "-e", memberExtension);
     return runPi({
-      name, cwd, isolated, args, tools, signal, board, sessionId, model, prompt: assignment, usage: this.options.usage,
+      name, cwd, isolated, args, policyTag: launch.tag, tools, signal, board, sessionId, model, prompt: assignment, usage: this.options.usage,
       message: message => {
         record(this.logs.get(name)!, message);
         this.options.changed();
@@ -235,6 +215,7 @@ export class Workers {
   private dismiss(question: Question) {
     if (!this.questions.delete(question)) return;
     clearTimeout(question.timer);
+    if (this.answering === question) this.answering = undefined;
     question.controller.abort();
     if (!this.disposed) this.options.changed();
   }
@@ -242,7 +223,7 @@ export class Workers {
   async answer(): Promise<void> {
     const q = this.questions.values().next().value;
     if (!q || this.answering || this.disposed) return;
-    this.answering = true;
+    this.answering = q;
     const { request, controller, name } = q;
     const { signal } = controller;
     const { ui } = this.ctx;
@@ -260,8 +241,12 @@ export class Workers {
           if (selected !== undefined && options.indexOf(selected) === options.lastIndexOf(selected)) {
             value = request.options[options.indexOf(selected)];
           }
-        } else if (request.method === "editor") value = await ui.editor(title, safe(request.prefill ?? ""));
-        else value = await ui.input(title, safe(request.placeholder ?? ""), { signal });
+        } else {
+          // Pi's editor has no cancellation hook. Use an abortable input and
+          // show any draft as a hint, never as an implicit answer.
+          const hint = request.method === "editor" ? request.prefill : request.placeholder;
+          value = await ui.input(title, safe(hint ?? ""), { signal });
+        }
         if (value !== undefined) reply = { ...base, value };
       }
     } catch (error) {
@@ -269,7 +254,6 @@ export class Workers {
     } finally {
       if (!signal.aborted) q.send(reply);
       this.dismiss(q);
-      this.answering = false;
       if (!this.disposed && this.ctx.mode === "rpc" && this.pending()) void this.answer();
     }
   }

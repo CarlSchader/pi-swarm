@@ -195,6 +195,13 @@ export async function discard(cwd: string, dir: string): Promise<void> {
   if (repo) {
     const tip = await head(dest);
     if (tip) await git(repo, ["merge-base", "--is-ancestor", tip, "HEAD"]);
+    // Both status and worktree remove trust skip-worktree/assume-unchanged
+    // flags. Check before status can refresh the index or set more flags.
+    const ignoreStat = await git(dest, ["config", "--bool", "--default", "false", "core.ignoreStat"]);
+    const entries = await git(dest, ["ls-files", "--cached", "-v", "-z"]);
+    if (ignoreStat.trim() !== "false" || entries.split("\0").some(entry => entry && !entry.startsWith("H "))) {
+      throw new Error("Git index flags or core.ignoreStat may hide changes");
+    }
     if (await git(dest, ["status", "--porcelain", "--ignored", "--untracked-files=all"])) throw new Error("Uncommitted files");
     await git(repo, ["worktree", "remove", dest]);
   } else {

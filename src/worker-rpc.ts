@@ -19,6 +19,7 @@ interface Invocation {
   cwd: string;
   isolated?: boolean;
   args: string[];
+  policyTag: string;
   tools: string[];
   sessionId: string;
   prompt: string;
@@ -54,8 +55,9 @@ export function runPi(run: Invocation): Promise<string | undefined> {
   const { name, signal, sessionId, model } = run;
   signal.throwIfAborted();
   const bridge = `swarm:${randomUUID()}`;
+  const grouped = process.platform !== "win32";
   const child = spawn(process.env.PI_SWARM_PI || "pi", run.args, {
-    cwd: run.cwd, shell: false, stdio: "pipe",
+    cwd: run.cwd, shell: false, stdio: "pipe", detached: grouped,
     env: {
       ...(run.isolated ? workspaceEnv() : process.env), PWD: run.cwd,
       PI_SWARM_MEMBER: name, PI_SWARM_BRIDGE: bridge, PI_SWARM_TOOLS: run.tools.join(","),
@@ -70,6 +72,15 @@ export function runPi(run: Invocation): Promise<string | undefined> {
     let stderr = "";
     let partial = "";
     let timer = setTimeout(() => stop(new Error("Pi worker startup timed out")), 60_000);
+    let drain: NodeJS.Timeout | undefined;
+
+    function killTree(signal: NodeJS.Signals) {
+      if (!child.pid) return;
+      if (grouped) {
+        try { process.kill(-child.pid, signal); }
+        catch { /* the process group may already be gone */ }
+      } else if (child.exitCode === null && child.signalCode === null) child.kill(signal);
+    }
 
     function send(command: RpcCommand | RpcExtensionUIResponse) {
       if (!stopping && child.stdin.writable) child.stdin.write(`${JSON.stringify(command)}\n`);
@@ -82,9 +93,9 @@ export function runPi(run: Invocation): Promise<string | undefined> {
       if (error && prompted) send({ type: "abort" });
       stopping = true;
       child.stdin.end();
-      timer = setTimeout(() => {
-        child.kill("SIGTERM");
-        timer = setTimeout(() => child.kill("SIGKILL"), 2_000);
+      if (!drain) timer = setTimeout(() => {
+        killTree("SIGTERM");
+        timer = setTimeout(() => killTree("SIGKILL"), 2_000);
       }, 1_000);
     }
     const abort = () => stop(new Error("Swarm worker aborted"));
@@ -108,8 +119,10 @@ export function runPi(run: Invocation): Promise<string | undefined> {
           }
           break;
         case "extension_ui_request":
-          if (event.method === "setStatus" && event.statusKey === bridge && event.statusText === "ready") ready = true;
-          else if (event.method === "input" && event.title === bridge) {
+          if (event.method === "setStatus" && event.statusKey === bridge) {
+            if (event.statusText !== run.policyTag) return stop(new Error("Worker launcher changed trust or extension flags"));
+            ready = true;
+          } else if (event.method === "input" && event.title === bridge) {
             if (!prompted) return stop(new Error("Unexpected startup board request"));
             const value = exchange(run.board, event.placeholder);
             send({ type: "extension_ui_response", id: event.id, value });
@@ -168,8 +181,21 @@ export function runPi(run: Invocation): Promise<string | undefined> {
         catch (error) { stop(error instanceof Error ? error : new Error(String(error))); }
       }
     });
-    child.on("close", (code, termination) => {
+    child.once("exit", () => {
+      // close waits for *all* inherited pipe writers, including helpers that
+      // outlive Pi. Let buffered JSON drain, then close even detached pipes.
       clearTimeout(timer);
+      killTree("SIGTERM");
+      drain = setTimeout(() => {
+        child.stdin.destroy();
+        child.stdout.destroy();
+        child.stderr.destroy();
+      }, 250);
+    });
+    child.once("close", (code, termination) => {
+      clearTimeout(timer);
+      clearTimeout(drain);
+      if (drain) killTree("SIGKILL");
       signal.removeEventListener("abort", abort);
       if (failure) reject(failure);
       else if (!stopping || code !== 0) reject(new Error(`Pi worker exited (${termination ?? code}): ${stderr.trim()}`));

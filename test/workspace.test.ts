@@ -6,6 +6,8 @@ import {
 import { devNull, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { capturePolicy } from "../src/workers.ts";
 import { discard, isolate } from "../src/workspace.ts";
 
 function git(cwd: string, ...args: string[]) {
@@ -59,6 +61,20 @@ test("Git isolation includes staged, unstaged, deleted, untracked and symlink en
   assert.equal(readFileSync(join(work, "file"), "utf8"), "independent");
 });
 
+test("an existing extensions directory cannot disguise an ignored permission hook", async t => {
+  const { source, dir, signal } = project(t);
+  mkdirSync(join(source, ".pi/extensions"), { recursive: true });
+  writeFileSync(join(source, ".gitignore"), "gate.ts\n");
+  writeFileSync(join(source, ".pi/extensions/readme.txt"), "tracked");
+  git(source, "add", ".pi/extensions/readme.txt");
+  writeFileSync(join(source, ".pi/extensions/gate.ts"), "export default () => {}");
+  const ctx = { cwd: source, isProjectTrusted: () => true } as ExtensionContext;
+  const policy = capturePolicy(ctx);
+  const work = await isolate(source, dir, signal);
+  assert.equal(existsSync(join(work, ".pi/extensions/readme.txt")), true);
+  assert.throws(() => policy(ctx, work), /resources differ/);
+});
+
 test("new Git repositories retain their first staged changes without needing a commit", async t => {
   const { source, dir, signal } = project(t, false);
   git(source, "init", "-q");
@@ -84,6 +100,18 @@ test("removal preserves ignored files and detached commits until they are landed
   assert.equal(existsSync(work), false);
   assert.equal(readFileSync(join(source, "sub/file"), "utf8"), "unlanded\n");
 });
+
+for (const flag of ["--skip-worktree", "--assume-unchanged", "core.ignoreStat"]) {
+  test(`removal cannot discard edits hidden by ${flag}`, async t => {
+    const { source, dir, signal } = project(t);
+    const work = await isolate(source, dir, signal);
+    if (flag === "core.ignoreStat") git(work, "config", flag, "true");
+    else git(work, "update-index", flag, "sub/file");
+    writeFileSync(join(work, "sub/file"), "only copy");
+    await assert.rejects(discard(source, dir), /may hide changes/);
+    assert.equal(readFileSync(join(work, "sub/file"), "utf8"), "only copy");
+  });
+}
 
 test("plain copies do not follow escaping links or silently delete changed content", async t => {
   const { source, dir, signal } = project(t, false);

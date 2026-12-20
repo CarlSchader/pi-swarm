@@ -30,6 +30,9 @@ export default function offline(pi: ExtensionAPI) {
       ]);
     } else if (request === "continue") {
       faux.setResponses([fauxAssistantMessage("intermediate"), fauxAssistantMessage("final")]);
+    } else if (request === "draft") {
+      const edit = await ctx.ui.editor("Edit", "draft proposal");
+      faux.setResponses([fauxAssistantMessage(edit ?? "cancelled")]);
     } else if (request === "questions") {
       const choice = await ctx.ui.select("Which?", ["A", "B"]);
       const text = await ctx.ui.input("Why?");
@@ -50,6 +53,7 @@ export default function offline(pi: ExtensionAPI) {
         model: model.id, thinking: options?.reasoning, cwd: ctx.cwd, trusted: ctx.isProjectTrusted(),
         tools: getCurrentTools(messages).map(tool => tool.name).sort(),
         identity: getCurrentSystemPrompt(messages).includes(`You are @${process.env.PI_SWARM_MEMBER},`),
+        appended: getCurrentSystemPrompt(messages).includes("extra CLI instructions"),
         requests: messages.filter(m => m.role === "user").map(m => JSON.stringify(m.content)),
       }))]);
     }
