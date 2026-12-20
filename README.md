@@ -38,7 +38,7 @@ Start one swarm at a time while idle. `/swarm` shows help; Tab completes command
 
 - **Board:** `Alt+S` or `/swarm board`. The tray shows the latest post, count and running workers. From an empty default editor, press ↓ then Enter to open a row. After the coordinator's turn, `Alt+X` hides it until the next post. On macOS, Alt requires Option as Meta.
 - **Roster:** `/swarm agents` or `/agents` if unclaimed.
-- **Direct messages:** During a swarm, start with an exact worker or verifier address followed by whitespace and text, e.g. `@api check edge cases`. Only that member receives it, even if `api` names a file or directory. For a killed member, Pi warns and forwards nothing. Bare `@api`, paths like `@api/routes.ts`, and unknown names remain normal Pi input.
+- **Direct messages:** During a swarm, start with an exact worker or verifier address followed by whitespace and text, e.g. `@api check edge cases`. If `api` also names a local file or directory, Pi warns and sends nothing. Use the board (`o`, then `m`) for the worker or `@./api` for the file. A killed member's address also warns without forwarding. Bare `@api`, paths like `@api/routes.ts`, and unknown names remain normal Pi input.
 - **Approvals/questions:** `Alt+J` or `/swarm answer` opens the next request for review. Unlike `agy`, `Ctrl+K` does not approve anything; Pi's default editor uses it to delete to the end of the line.
 - **Stop:** `/swarm stop` or `/swarm cancel`. Closing the board doesn't stop work.
 
@@ -58,15 +58,17 @@ Start one swarm at a time while idle. `/swarm` shows help; Tab completes command
 - **Paused** after an error or quota failure needs a mention, direct message or model change, not just a quota refresh. **Killed** is permanent; add a new name instead.
 - Workers default to the coordinator's model. Request an available, in-scope `provider/model` at creation or switch a waiting or paused worker. Use `/login`, provider settings or the environment for authentication; a parent-only `--api-key` isn't forwarded.
 - Maximum 8 per batch, 16 live workers and verifiers combined; 8 KiB per JSON-quoted post or direct message.
-- Finishing posts a summary and stops workers. Coordinator abort, session switch, tree navigation, reload or exit also stop work without undoing edits. Saved sessions restore the branch's last board read-only. Start another `/swarm <task>` for a new team.
+- Finishing posts a summary and stops workers. The coordinator can't run commands or edit files during its final report. Normal tools return once that turn settles.
+- Coordinator abort, session switch, tree navigation, reload or exit stop work without undoing edits. Saved sessions restore the branch's last board read-only. Start another `/swarm <task>` for a new team.
 
 ## Worker policy
 
 Each worker wake launches Pi in RPC mode. Permission hooks reload; in-memory grants don't transfer. Use RPC-compatible hooks: startup dialogs and TUI-only prompts aren't supported. Workers get the parent's enabled core tools plus board tools, not built-in MCP. Read-only workers lack shell and write tools.
 
-- At **session start**, pi-swarm captures trust and launch flags and fingerprints trusted project resources in memory. Workers can't launch if trust or those resources change or can't be verified (links, special files, over 4,096 entries or 32 MiB). Review changes before restarting Pi.
+- At **session start**, pi-swarm captures project trust and launch flags. For trusted projects it fingerprints conventional locations: `.pi/settings.json`, `.pi/mcp.json`, `.pi/SYSTEM.md`, `.pi/APPEND_SYSTEM.md`, the `.pi/{extensions,skills,themes,prompts}` trees and `.agents/skills` in the project and its ancestors (excluding the home directory). Changes to trust or fingerprints, links, special files, or a scan over 4,096 entries or 32 MiB can block launches.
+- **The fingerprint doesn't follow references.** If `.pi/settings.json` lists `../gate.ts`, the settings are checked, not that file. Package contents, imports and CLI extensions outside the scanned locations can change between wakes. Review and protect these separately.
 - Explicit `-e` extensions and boolean extension flags carry over. Extension flags with values block launch rather than copying potentially sensitive arguments. Wrappers must preserve trust and extension flags.
-- **Trusted project installs work in the shared workspace.** Isolation requires matching resources in both copies. Pi-swarm refuses to relocate nonempty `packages`, `extensions`, `skills`, `themes` or `prompts` lists in trusted `.pi/settings.json`, including the package added by `pi install --local`. Adding `-e` doesn't override those lists.
+- **Trusted project installs work in the shared workspace.** Isolation requires matching fingerprints in both copies. Pi-swarm refuses to relocate nonempty `packages`, `extensions`, `skills`, `themes` or `prompts` lists in trusted `.pi/settings.json`, including the package added by `pi install --local`. Adding `-e` doesn't override those lists.
 
 **Not a sandbox.** Workers inherit your environment and Pi agent directory. Pi doesn't ask before every action. Review extensions and limit credentials.
 
