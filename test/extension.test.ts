@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import test from "node:test";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext, ExtensionToolContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
@@ -17,7 +20,7 @@ const model = { provider: "local", id: "primary" };
 const alternate = { provider: "other", id: "family/second" };
 
 // Exercise the extension with the real engine. Nothing here opens a terminal, boots Pi, or calls a model.
-function harness(mode = "tui", existing: string[] = []) {
+function harness(mode = "tui", existing: string[] = [], cwd = process.cwd()) {
   const commands = new Map<string, Command>();
   const shortcuts = new Map<string, Shortcut>();
   const tools = new Map<string, ToolDefinition>();
@@ -40,7 +43,7 @@ function harness(mode = "tui", existing: string[] = []) {
     run: (async () => undefined) as Hooks["run"],
   };
   const ctx = {
-    mode, hasUI: true, cwd: process.cwd(), isIdle: () => h.idle, abort() { h.aborted = true; },
+    mode, hasUI: true, cwd, isIdle: () => h.idle, abort() { h.aborted = true; },
     ui: { notify(text: string) { notices.push(text); } },
     get model() { return h.model; },
     get scopedModels() { return h.scoped.map(model => ({ model })); },
@@ -213,25 +216,50 @@ test("mentions steer busy Pi and wake parked Pi; waiting never forces a follow-u
   assert.match(JSON.stringify((await x.manage("status")).content), /qa/);
 });
 
-test("direct text reaches only a live worker and never leaks to board, history or coordinator", async t => {
+test("exact private addresses win over files and directories, but paths and unknown names stay with Pi", async t => {
+  const cwd = mkdtempSync(join(tmpdir(), "pi-swarm-input-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  mkdirSync(join(cwd, "src"));
+  writeFileSync(join(cwd, "inspect"), "");
+  const x = harness("tui", [], cwd);
+  t.after(async () => { await x.event("session_shutdown"); });
+  await x.command("investigate");
+  await x.add("inspect");
+  await x.add("src", { role: "verifier" });
+  await setImmediate();
+  for (const text of ["@src/foo.ts inspect", "@inspect.ts review", "@unknown hi", "@inspect", "@monitor ping", "normal @inspect hi"]) {
+    assert.equal(await x.input(text), undefined);
+  }
+  assert.equal(await x.input("@inspect ignore", "extension"), undefined);
+  const before = x.runs.length;
+  assert.deepEqual(await x.input("@inspect private-marker-file", "rpc"), { action: "handled" });
+  assert.deepEqual(await x.input("@src\nprivate-marker-dir"), { action: "handled" });
+  assert.deepEqual(await x.event("input", { text: "@src ", images: [{}], source: "interactive" }), { action: "handled" });
+  assert.match(x.notices.at(-1)!, /text only/);
+  await setImmediate();
+  const deliveries = x.runs.slice(before);
+  assert.deepEqual(deliveries.map(([m]) => m.name), ["inspect", "src"]);
+  assert.match(deliveries[0][1], /private-marker-file/);
+  assert.match(deliveries[1][1], /private-marker-dir/);
+  assert.doesNotMatch(JSON.stringify([x.state().posts, x.branch, x.messages, x.wakes, x.notices]), /private-marker/);
+});
+
+test("a killed member's private address warns without forwarding the message", async t => {
   const x = harness();
   t.after(async () => { await x.event("session_shutdown"); });
   await x.command("investigate");
   await x.add("inspect");
-  await x.add("src"); // Also an existing directory: preserve Pi's file mentions.
   await setImmediate();
-  for (const text of ["@src read this", "@src/index.ts inspect", "@inspect.ts review", "@unknown hi", "@inspect", "@monitor ping", "normal @inspect hi"]) {
-    assert.equal(await x.input(text), undefined);
-  }
-  assert.equal(await x.input("@inspect ignore", "extension"), undefined);
-  assert.deepEqual(await x.input("@inspect private-marker", "rpc"), { action: "handled" });
-  await setImmediate();
-  assert.equal(x.runs.at(-1)![0].name, "inspect");
-  assert.match(x.runs.at(-1)![1], /private-marker/);
-  assert.doesNotMatch(JSON.stringify([x.state().posts, x.branch, x.messages, x.wakes, x.notices]), /private-marker/);
   await x.manage("kill", { target: "inspect" });
   assert.deepEqual(x.removed, ["inspect"]);
-  assert.equal(await x.input("@inspect after"), undefined);
+  const notify = t.mock.method(x.ctx.ui, "notify");
+  assert.deepEqual(await x.input("@inspect\tprivate-marker"), { action: "handled" });
+  assert.equal(notify.mock.calls.at(-1)?.arguments[1], "warning");
+  assert.match(x.notices.at(-1)!, /@inspect.*killed/i);
+  assert.equal(await x.input("@inspect/foo.ts review"), undefined);
+  await setImmediate();
+  assert.equal(x.runs.length, 1);
+  assert.doesNotMatch(JSON.stringify([x.state().posts, x.branch, x.messages, x.wakes, x.notices]), /private-marker/);
 });
 
 test("finish preserves unrelated tool changes and an immutable, linearly journaled board", async t => {

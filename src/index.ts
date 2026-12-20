@@ -1,5 +1,3 @@
-import { existsSync } from "node:fs";
-import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { type Coordinator, instructions, modelId, plain, registerCoordinatorTools, requireModel, setSwarmTools } from "./coordinator-tools.ts";
 import { Swarm } from "./engine.ts";
@@ -232,11 +230,16 @@ export default function swarmExtension(pi: ExtensionAPI, runtime: Runtime = { Wo
 
   pi.on("input", (event, ctx) => {
     if (!active || !board || event.source === "extension") return;
-    const match = /^@([\w-]+)\s+([\s\S]+)$/.exec(event.text);
-    if (!match || !match[2].trim()) return;
+    // An exact member address is private even if a file shares its name. Paths lack the whitespace boundary.
+    const match = /^@([\w-]+)\s+(.*)$/s.exec(event.text);
+    if (!match) return;
     const [, name, text] = match;
     const worker = board.members.find(m => m.name === name && (m.role === "worker" || m.role === "verifier"));
-    if (!worker || worker.state === "killed" || existsSync(join(ctx.cwd, name))) return;
+    if (!worker) return;
+    if (worker.state === "killed") {
+      ctx.ui.notify(`@${name} was killed. Private message not sent.`, "warning");
+      return { action: "handled" };
+    }
     try {
       if (event.images?.length) throw new Error("Private swarm messages support text only. Nothing was sent.");
       active.swarm.direct(name, text);
