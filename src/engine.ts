@@ -261,20 +261,26 @@ export class Swarm {
     };
   }
 
+  private waitBoundary(m: Member, since: number): number {
+    const { posts } = this.state;
+    const { contextThrough, read } = this.inbox.get(m)!;
+    since = Math.max(since, contextThrough, this.cursors[m.name]);
+    // Sparse reads are transient. Persist the acknowledged prefix in the wait,
+    // stopping at the first unseen context. Addressed mail has its own queue.
+    while (since < posts.length && !context(m, posts[since], read)) since++;
+    return since;
+  }
+
   private wait(m: Member, spec: WaitSpec): string {
     this.actor(m.name);
     checkWait(spec);
     const box = this.inbox.get(m)!;
-    let since = Math.max(spec.since ?? box.start, box.contextThrough, this.cursors[m.name]);
+    const since = this.waitBoundary(m, spec.since ?? box.start);
     const mentions_only = spec.mentions_only ?? true;
-    const { posts } = this.state;
-    // Sparse reads are transient. Persist the acknowledged prefix in the wait,
-    // stopping at the first unseen context. Addressed mail has its own queue.
-    while (since < posts.length && !context(m, posts[since], box.read)) since++;
     m.wait = { since, mentions_only };
     // Busy workers re-check in drain. Pi owns the coordinator's turn, so a late
     // registration can also find matching posts with no engine delivery in flight.
-    if (!this.active.has(m) && m.state !== "paused" && (box.queue.length || (!mentions_only && since < posts.length))) {
+    if (!this.active.has(m) && m.state !== "paused" && (box.queue.length || (!mentions_only && since < this.state.posts.length))) {
       this.schedule(m);
     }
     this.changed();
@@ -289,7 +295,10 @@ export class Swarm {
       if (post.id === cursor + 1) cursor++;
     }
     this.cursors[m.name] = cursor;
-    return cursor !== before;
+    // A DM leaves the wait active, and a sparse read can advance it alone.
+    const since = m.wait?.since;
+    if (m.wait) m.wait.since = this.waitBoundary(m, since ?? 0);
+    return cursor !== before || m.wait?.since !== since;
   }
 
   private read(m: Member, spec: ReadSpec): string {

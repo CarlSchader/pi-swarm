@@ -311,6 +311,53 @@ test("restoring an all-post wait retains sparse reads without an extra turn afte
   assert.deepEqual(restored.turns[1].prompt.match(/^#\d+/gm), ["#3"]);
 });
 
+test("a restored all-post wait does not replay context read during a DM", async t => {
+  const live = harness(t);
+  live.swarm.add({ name: "qa", brief: "start" });
+  await settle();
+  live.turns[0].tools.wait!({ mentions_only: false });
+  live.turns[0].finish();
+  await settle();
+  live.swarm.direct("qa", "private question");
+  await settle();
+  live.lead.post("new public context");
+  assert.match(live.turns[1].tools.read(), /new public context/);
+  live.turns[1].finish();
+  await settle();
+  assert.equal(live.turns.length, 2);
+  const saved = live.snapshots.at(-1)!;
+  assert.equal(saved.cursors?.qa, 2);
+  assert.deepEqual(saved.members.find(m => m.name === "qa")?.wait, { since: 2, mentions_only: false });
+  live.swarm.dispose();
+  const restored = harness(t, structuredClone(saved));
+  restored.swarm.direct("qa", "private follow-up");
+  await settle();
+  assert.match(restored.turns[0].prompt, /private follow-up/);
+  restored.turns[0].finish();
+  await settle();
+  assert.equal(restored.turns.length, 1);
+});
+
+test("sparse reads advance a saved wait past queued mail but not unseen context", async t => {
+  const { swarm, lead, turns, snapshots } = harness(t);
+  swarm.add({ name: "qa", brief: "start" });
+  await settle();
+  const { tools } = turns[0];
+  tools.wait!({});
+  lead.post("@qa queued assignment");
+  lead.post("read first");
+  lead.post("unseen context");
+  lead.post("read later");
+  tools.query!({ seqs: [5, 3] });
+  const saved = snapshots.at(-1)!;
+  assert.equal(saved.cursors?.qa, 0);
+  assert.deepEqual(saved.pendingPosts?.qa, [1, 2]);
+  assert.equal(saved.members.find(m => m.name === "qa")?.wait?.since, 3);
+  turns[0].finish();
+  await settle();
+  assert.deepEqual(turns[1].prompt.match(/^#\d+/gm), ["#2", "#4"]);
+});
+
 test("a wait never drops a queued assignment in favor of a newer since or oversized context", async t => {
   const { swarm, state, lead, turns } = harness(t);
   swarm.add({ name: "qa", brief: "start" });
