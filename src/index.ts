@@ -56,15 +56,19 @@ export default function swarmExtension(pi: ExtensionAPI, runtime: Runtime = { ca
   let board: State | undefined;
   let ui: View | undefined;
 
-  function info(ctx: ExtensionContext, text: string) {
-    if (ctx.hasUI) return ctx.ui.notify(text);
-    if (ctx.mode === "json") return pi.appendEntry("pi-swarm.info", { text });
-    // Pi prints the last assistant even if it predates this command. End a resumed
-    // transcript with a local marker, never the board text, without triggering a turn.
-    if (ctx.sessionManager.buildSessionProjection().messages.at(-1)?.role === "assistant") {
+  // Pi prints the last assistant even on a failed command. End a resumed
+  // transcript with a local marker, never the board text, without triggering a turn.
+  function markPrintCommand(ctx: ExtensionContext) {
+    if (ctx.mode === "print" && ctx.sessionManager.buildSessionProjection().messages.at(-1)?.role === "assistant") {
       pi.sendMessage({ customType: "pi-swarm.info", display: false, content: "[Local swarm command handled.]" },
         { triggerTurn: false });
     }
+  }
+
+  function info(ctx: ExtensionContext, text: string) {
+    if (ctx.hasUI) return ctx.ui.notify(text);
+    if (ctx.mode === "json") return pi.appendEntry("pi-swarm.info", { text });
+    markPrintCommand(ctx);
     writeSync(1, `${text}\n`); // Pi redirects console output to stderr in print mode.
   }
 
@@ -311,6 +315,7 @@ export default function swarmExtension(pi: ExtensionAPI, runtime: Runtime = { ca
         if (!ctx.hasUI) {
           console.error(plain(String(error)));
           process.exitCode = 1;
+          markPrintCommand(ctx);
         } else ctx.ui.notify(plain(String(error)), "error");
       }
     },
