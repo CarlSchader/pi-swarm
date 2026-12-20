@@ -208,7 +208,7 @@ export default function swarmExtension(pi: ExtensionAPI, runtime: Runtime = { ca
     const workers: Pool = new runtime.Workers(ctx, {
       id: state.id, tools: pi.getActiveTools().filter(name => core.has(name)), policy,
       usage(record: Parameters<ExtensionAPI["appendUsage"]>[0]) {
-        if (active && active.workers === workers) pi.appendUsage(record);
+        if (active && active.workers === workers) pi.appendUsage?.(record);
       },
       changed() {
         if (!active || active.workers !== workers) return;
