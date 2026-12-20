@@ -230,9 +230,6 @@ test("activation binds the current chat, model scope, coordinator prompt and liv
   assert.equal(x.h.answered, 1);
   assert.deepEqual(x.opened, ["board", "board", "agents", "agents"]);
   assert.equal(x.h.dismissed, 1);
-  const record = { kind: "swarm", provider: "local", model: "primary" } as Usage;
-  x.pools[0].usage(record);
-  assert.deepEqual(x.usage, [record]);
   for (const model of ["primary", "local/excluded", "local/unavailable", "other/nope"]) {
     await assert.rejects(x.add("invalid", { model }), /scope/i);
   }
@@ -250,6 +247,29 @@ test("activation binds the current chat, model scope, coordinator prompt and liv
   assert.equal(x.state().members.find(m => m.name === "checker")?.model, "local/primary");
   await assert.rejects(x.call("post_board", { text: "not posted" }, AbortSignal.abort()), /abort/i);
 });
+
+for (const accounting of [true, false]) {
+  test(`workers report results ${accounting ? "with" : "without"} pi.appendUsage`, async t => {
+    const x = harness();
+    t.after(async () => { await x.event("session_shutdown"); });
+    if (!accounting) Reflect.deleteProperty(x.pi, "appendUsage");
+    const record: Usage = {
+      kind: "swarm", note: "qa", provider: "local", model: "primary",
+      usage: { input: 10, output: 3, cacheRead: 0, cacheWrite: 0, totalTokens: 13,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+    };
+    x.h.run = async () => {
+      x.pools[0].usage(record);
+      return "Tests passed";
+    };
+    await x.command("check");
+    await x.add("qa");
+    await setImmediate();
+    assert.equal(x.state().members.find(m => m.name === "qa")?.state, "waiting", x.notices.join("\n"));
+    assert.equal(x.state().posts.at(-1)?.text, "@coordinator Tests passed");
+    assert.deepEqual(x.usage, accounting ? [record] : []);
+  });
+}
 
 test("mentions continue at turn boundaries and wake parked Pi without steering", async t => {
   const x = harness();

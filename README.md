@@ -6,13 +6,16 @@
 
 ## Run locally
 
-Use Pi 1.10.0 (Node.js 22.19+) with a tool-capable model selected via `/model`. From your project, choose one:
+Use Node.js 22.19+ and select a tool-capable model via `/model`. From your project, choose one:
 
 ```sh
-pi -e /absolute/path/to/pi-swarm                     # once, no build
-pi install /absolute/path/to/pi-swarm && pi          # personal install
-pi install --local /absolute/path/to/pi-swarm && pi  # trusted project, inherit workspace only
+pi install git:github.com/CarlSchader/pi-swarm && pi  # personal install from GitHub
+pi -e /absolute/path/to/pi-swarm                      # once, no build
+pi install /absolute/path/to/pi-swarm && pi           # personal install from a local copy
+pi install --local /absolute/path/to/pi-swarm && pi   # trusted project, inherit workspace only
 ```
+
+Tested on Pi 1.10.0 (full suite) and 1.7.0 (headless and live RPC). Without `pi.appendUsage` (added in Pi 1.8.0), workers still run and use quota, but the coordinator's session totals exclude their usage.
 
 Workers use `pi` on `PATH` or the executable specified by `PI_SWARM_PI`. For [isolated workers](#worker-policy), prefer `-e` or a personal install.
 
