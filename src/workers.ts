@@ -33,13 +33,12 @@ interface Question {
 const memberExtension = fileURLToPath(new URL("./member.ts", import.meta.url));
 const validName = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
 
-function directory(id: string, name: string, create = false) {
-  if (typeof name !== "string" || !validName.test(name)) throw new Error("Invalid swarm member name");
+function storage(create: boolean, ...parts: string[]) {
   const agent = resolve(getAgentDir());
   if (create) mkdirSync(agent, { recursive: true, mode: 0o700 });
   if (!lstatSync(agent, { throwIfNoEntry: false })) return;
   let dir = realpathSync(agent);
-  for (const part of ["swarm", id, name]) {
+  for (const part of ["swarm", ...parts]) {
     dir = join(dir, part);
     if (create) mkdirSync(dir, { recursive: true, mode: 0o700 });
     const stat = lstatSync(dir, { throwIfNoEntry: false });
@@ -47,6 +46,26 @@ function directory(id: string, name: string, create = false) {
     if (!stat.isDirectory()) throw new Error(`Unsafe swarm directory: ${dir}`);
   }
   return dir;
+}
+
+function directory(id: string, name: string, create = false) {
+  if (typeof name !== "string" || !validName.test(name)) throw new Error("Invalid swarm member name");
+  return storage(create, id, name);
+}
+
+// A name is never reused within a swarm. Consume its one chance to capture
+// @coordinator before even checking cancellation or setting up worker storage.
+// Keep only an empty marker, outside the possibly failed worker directory.
+function claimCoordinatorFork(id: string, name: string) {
+  const root = storage(true, id)!;
+  try {
+    closeSync(openSync(join(root, `.${name}.fork`), "wx", 0o600));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
+    throw error;
+  }
+  // Older attempts may have left a directory without a recording or marker.
+  return !lstatSync(join(root, name), { throwIfNoEntry: false });
 }
 
 function sessionFile(dir: string) {
@@ -166,7 +185,6 @@ export class Workers {
   }
 
   private async start(member: Member, prompt: string, signal: AbortSignal, board: BoardTools) {
-    signal.throwIfAborted();
     const { name, role, model, forkFrom, owner = "coordinator" } = member;
     if ((role !== "worker" && role !== "verifier") || typeof name !== "string" || !validName.test(name) ||
         typeof owner !== "string" || !validName.test(owner) || owner === name ||
@@ -174,6 +192,9 @@ export class Workers {
       throw new Error("Invalid worker");
     }
     if (owner !== "coordinator" && forkFrom === "coordinator") throw new Error("Helpers cannot fork @coordinator");
+    const { id, policy } = this.options;
+    const freshFork = forkFrom === "coordinator" && claimCoordinatorFork(id, name);
+    signal.throwIfAborted();
     // The board persists inherited restrictions. Also enforce the actual
     // launching parent's limits here, even if a helper omits the options.
     const parent = this.limits.get(owner);
@@ -194,7 +215,6 @@ export class Workers {
     const core = readOnly ? ["read", "grep", "find", "ls"] : ["read", "grep", "find", "ls", "edit", "write", "bash", "powershell"];
     const tools = [...core.filter(tool => this.options.tools.includes(tool)), ...boardTools];
     if (board.manage) tools.push("swarm");
-    const { id, policy } = this.options;
     if (!policy) throw new Error("Missing worker policy from session start");
     const sessionId = `${id}-${name}-worker`;
     const dir = directory(id, name, true)!;
@@ -212,7 +232,10 @@ export class Workers {
       args.push("--fork", recording);
     }
     // Freeze the delegation boundary before workspace setup can yield to a follow-up.
-    const snapshot = !file && forkFrom === "coordinator" ? captureCoordinator(this.ctx) : undefined;
+    if (!file && forkFrom === "coordinator" && !freshFork) {
+      throw new Error(`Original @coordinator snapshot unavailable for @${name}; create a fresh fork with a new name.`);
+    }
+    const snapshot = !file && freshFork ? captureCoordinator(this.ctx) : undefined;
     const cwd = workspace === "inherit" ? this.ctx.cwd : await isolate(this.ctx.cwd, dir, signal, workspace);
     signal.throwIfAborted();
     const launch = policy(this.ctx, cwd);

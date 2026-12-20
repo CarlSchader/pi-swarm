@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -210,7 +210,8 @@ test("a helper launched via the board cannot shed its parent's read-only or isol
 test("only the coordinator can fork its saved active Pi context; worker wakes never refork it", async t => {
   const { workers, options, ctx, cwd, agent, signal, usage } = setup(t);
   const child = { ...worker, forkFrom: "coordinator", readOnly: true };
-  await assert.rejects(workers.run(child, "inspect", signal, board), /saved Pi conversation/);
+  const unsaved = { ...child, name: "unsaved" };
+  await assert.rejects(workers.run(unsaved, "inspect", signal, board), /saved Pi conversation/);
   const sm = SessionManager.create(cwd, join(agent, "sessions"));
   const user = (content: string) => sm.appendMessage({ role: "user", content, timestamp: Date.now() });
   const base = user("draft to replace");
@@ -225,6 +226,7 @@ test("only the coordinator can fork its saved active Pi context; worker wakes ne
   const original = readFileSync(source, "utf8");
   const live = new Workers({ ...ctx, sessionManager: sm }, options);
   t.after(() => live.dispose());
+  await assert.rejects(live.run(unsaved, "retry", signal, board), /fresh fork/);
   await assert.rejects(live.run({ ...child, owner: "peer" }, "inspect", signal, board), /cannot fork/);
   await assert.rejects(live.run({ ...child, forkFrom: source }, "inspect", signal, board), /Invalid worker/);
   const info = JSON.parse((await live.run(child, "inspect", signal, board))!);
@@ -247,13 +249,79 @@ test("isolated coordinator forks exclude follow-ups arriving during workspace se
   sm.appendMessage({ role: "user", content: "delegated context", timestamp: Date.now() });
   const live = new Workers({ ...ctx, sessionManager: sm }, options);
   t.after(() => live.dispose());
-  const pending = live.run({ ...worker, forkFrom: "coordinator", workspace: "share" }, "inspect", signal, board);
+  const child = { ...worker, forkFrom: "coordinator", workspace: "share" as const };
+  const pending = live.run(child, "inspect", signal, board);
   sm.appendMessage({ role: "user", content: "private concurrent follow-up", timestamp: Date.now() });
   const info = JSON.parse((await pending)!);
   assert.notEqual(info.cwd, cwd);
   assert.match(info.requests.join("\n"), /delegated context/);
   assert.doesNotMatch(info.requests.join("\n"), /private concurrent follow-up/);
   assert.doesNotMatch(live.transcript(worker.name).join("\n"), /private concurrent follow-up/);
+  await live.dispose();
+
+  const restored = new Workers({ ...ctx, sessionManager: SessionManager.open(sm.getSessionFile()!) }, options);
+  t.after(() => restored.dispose());
+  const resumed = JSON.parse((await restored.run(child, "resume", signal, board))!);
+  assert.equal(resumed.cwd, info.cwd);
+  assert.deepEqual(resumed.requests.slice(0, -1), info.requests);
+  assert.doesNotMatch(restored.transcript(child.name).join("\n"), /private concurrent follow-up/);
+});
+
+test("failed isolation cannot turn a retry or reload into a later coordinator fork", async t => {
+  const { options, ctx, cwd, agent, signal, usage } = setup(t);
+  const sm = SessionManager.create(cwd, join(agent, "sessions"));
+  sm.appendMessage({ role: "user", content: "delegated context", timestamp: Date.now() });
+  const live = new Workers({ ...ctx, sessionManager: sm }, options);
+  t.after(() => live.dispose());
+  const child = { ...worker, forkFrom: "coordinator", workspace: "share" as const };
+  const unsafe = join(cwd, "escape");
+  symlinkSync(agent, unsafe);
+  await assert.rejects(live.run(child, "inspect", signal, board), /Link leaves workspace/);
+  rmSync(unsafe);
+  sm.appendMessage({ role: "user", content: "private while paused", timestamp: Date.now() });
+  await assert.rejects(live.run(child, "retry", signal, board), /fresh fork.*new name/);
+  await live.dispose();
+
+  const restored = new Workers({ ...ctx, sessionManager: SessionManager.open(sm.getSessionFile()!) }, options);
+  t.after(() => restored.dispose());
+  await assert.rejects(restored.run({ ...child, model: "faux/family/second" }, "retry", signal, board), /fresh fork/);
+  assert.deepEqual(restored.transcript(child.name), []);
+  assert.equal(usage.length, 0);
+});
+
+test("early launch failures and cancellation consume the fork without recording private context", async t => {
+  const { options, ctx, cwd, agent, controller, signal, usage } = setup(t);
+  const sm = SessionManager.create(cwd, join(agent, "sessions"));
+  sm.appendMessage({ role: "user", content: "original private context", timestamp: Date.now() });
+  const project = { ...ctx, sessionManager: sm };
+  const live = new Workers(project, options);
+  t.after(() => live.dispose());
+  const fork = { ...worker, forkFrom: "coordinator" };
+  const unavailable = { ...fork, name: "unavailable" };
+  await assert.rejects(live.run({ ...unavailable, model: "faux/missing" }, "inspect", signal, board), /Unavailable worker model/);
+  const denied = { ...fork, name: "denied" };
+  project.isProjectTrusted = () => true;
+  await assert.rejects(live.run(denied, "inspect", signal, board), /resources differ/);
+  project.isProjectTrusted = ctx.isProjectTrusted;
+  const cancelled = { ...fork, name: "cancelled" };
+  await assert.rejects(live.run(cancelled, "inspect", AbortSignal.abort(), board), /abort/i);
+  const interrupted = { ...fork, workspace: "share" as const };
+  const pending = live.run(interrupted, "inspect", signal, board);
+  controller.abort();
+  await assert.rejects(pending, /abort/i);
+  await live.dispose();
+
+  sm.appendMessage({ role: "user", content: "new private message", timestamp: Date.now() });
+  const restored = new Workers({ ...ctx, sessionManager: SessionManager.open(sm.getSessionFile()!) }, options);
+  t.after(() => restored.dispose());
+  for (const child of [unavailable, denied, cancelled, interrupted]) {
+    await assert.rejects(restored.run(child, "retry", new AbortController().signal, board), /fresh fork/);
+    assert.deepEqual(restored.transcript(child.name), []);
+  }
+  assert.equal(usage.length, 0);
+  for (const entry of readdirSync(join(agent, "swarm", options.id), { recursive: true, withFileTypes: true })) {
+    if (entry.isFile()) assert.equal(readFileSync(join(entry.parentPath, entry.name)).length, 0);
+  }
 });
 
 test("a killed worker can be forked into a read-only isolated verifier with a separate recording", async t => {
