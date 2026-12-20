@@ -1,4 +1,15 @@
-import type { Member } from "./types.ts";
+import type { Channel, Member, Post } from "./types.ts";
+
+export function channelName(name: string): string {
+  const bare = typeof name === "string" ? name.replace(/^#/, "").toLowerCase() : "";
+  if (bare.length > 32 || !/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(bare)) throw new Error("Invalid channel name.");
+  return bare;
+}
+
+/** Main is always visible. Explicit reads and mentions can cross subscriptions. */
+export function visible(m: Member, post: Post): boolean {
+  return !post.channel || m.role === "coordinator" || !!m.channels?.includes(post.channel) || post.to.includes(m.name);
+}
 
 export function matches(m: Member, name: string): boolean {
   return m.role !== "monitor" && m.state !== "killed" && (name === "all" || m.name === name || m.group === name);
@@ -49,22 +60,28 @@ function prose(text: string): string {
 function mentions(text: string): Set<string> {
   const names = new Set<string>();
   // Exclude emails, escaped @s, paths and scoped packages; don't match a prefix of a longer name.
-  for (const match of prose(text).matchAll(/(?<![\p{L}\p{N}_.+/@\\-])@([a-zA-Z][\w-]*)(?![\p{L}\p{N}_/-]|\.\w)/gu)) {
-    const name = match[1];
+  for (const match of prose(text).matchAll(/(?<![\p{L}\p{N}_.+/@\\-])@(#?[a-zA-Z][\w-]*)(?![\p{L}\p{N}_/-]|\.\w)/gu)) {
+    const name = match[1].toLowerCase();
+    if (name === "#main") throw new Error("@#main is not a channel mention. Use @all to address everyone.");
     if (name === "name" || name === "mention") throw new Error(`Quote the placeholder @${name} in backticks or use a real member.`);
     names.add(name);
   }
   return names;
 }
 
-export function recipients(from: string, text: string, members: readonly Member[]): { to: Member[]; warning: string } {
+export function recipients(from: string, text: string, members: readonly Member[], channels: readonly Channel[] = []) {
+  const names = mentions(text);
   const to = new Set<Member>();
   const unknown: string[] = [];
-  for (const name of mentions(text)) {
-    const recipients = members.filter(m => matches(m, name));
+  for (const name of names) {
+    if (name === "monitor") continue; // A local timer, never a model or inbox.
+    const channel = name.startsWith("#") && channels.find(c => c.name === name.slice(1) && !c.archived);
+    const recipients = members.filter(m => channel
+      ? m.role === "coordinator" || (m.state !== "killed" && m.channels?.includes(channel.name))
+      : matches(m, name));
     if (!recipients.length) unknown.push(`@${name}`);
     for (const m of recipients) if (m.name !== from) to.add(m);
   }
   const warning = unknown.length ? ` Warning: unknown, killed or inactive: ${unknown.join(", ")}.` : "";
-  return { to: [...to], warning };
+  return { to: [...to], warning, monitor: names.has("monitor"), mentioned: names.size > 0 };
 }
