@@ -51,6 +51,8 @@ function harness(mode = "tui", Screen: typeof TuiMainScreen | typeof TuiAltScree
   const transcript = ["Assistant: private report", "Tool: read internal/importer"];
   const source = {
     current: state as State | undefined,
+    live: true,
+    connected: () => source.live,
     state: () => source.current,
     transcript: (name: string) => [`Conversation with ${name}`, ...transcript],
     pending: () => log.pending,
@@ -336,9 +338,11 @@ test("narrow, short and resizable terminals: hostile fields never inject termina
   const h = harness("tui", TuiAltScreen);
   const hostile = "👩‍💻東京e\u0301\r\n\x1b]52;c;secret\x07\x1b[2J\u009b31m\u202e";
   Object.assign(h.state, { title: hostile, goal: hostile });
-  Object.assign(h.state.members[3], { model: hostile, brief: hostile, progress: hostile });
+  Object.assign(h.state.members[3], { model: hostile, brief: hostile, progress: hostile, owner: hostile, channels: [hostile] });
+  h.state.channels = [{ name: hostile, topic: hostile, creator: hostile }];
   h.transcript.push(hostile);
   h.post("importer", `# ${hostile}\n\n${hostile.repeat(8)}`);
+  h.state.posts.at(-1)!.channel = hostile;
   h.swarm.update();
   const closed = h.swarm.open();
   for (const rows of [2, 8, 14, 24, 28, 35, 60]) {
@@ -366,7 +370,7 @@ test("narrow, short and resizable terminals: hostile fields never inject termina
   h.swarm.dispose();
 });
 
-test("tray follows live workers, guards dismissal during coordinator turns, and revives only on a new post", () => {
+test("tray follows workers, guards dismissal during coordinator turns, and revives on a post but not a progress edit", () => {
   const h = harness();
   for (const m of h.state.members) m.state = "working";
   h.swarm.update();
@@ -391,10 +395,103 @@ test("tray follows live workers, guards dismissal during coordinator turns, and 
   h.state.done = true;
   h.swarm.update();
   assert.match(h.tray(), /Done.*Finished/);
-  assert.equal(h.raw(down), undefined);
+  assert.equal(h.raw(down), true);
+  assert.match(h.tray(), /^> ● Done/);
   h.swarm.dispose();
   h.swarm.dispose();
   assert.equal(h.log.unmounted, 2);
+});
+
+test("completed swarm tray opens parked workers, accepts DMs, and revives on new work without a post", async () => {
+  const h = harness("tui", TuiAltScreen);
+  h.state.members[4].state = "waiting";
+  h.state.done = true;
+  h.swarm.update();
+  assert.equal(h.tray().split("\n").length, 1);
+  h.editor.setText("draft");
+  assert.equal(h.raw(down), undefined);
+  h.editor.setText("");
+  for (const shortcut of ["\x0b", "\x1bj", "\x1bs", "\x1bx", "\x1b[1;5B"]) {
+    assert.equal(h.raw(down), true);
+    assert.equal(h.raw(shortcut), undefined);
+    assert.equal(h.raw(enter), undefined);
+  }
+  h.raw(down);
+  assert.match(h.tray(), /^> ● Done[\s\S]*Worker \(search\).*waiting/);
+  h.raw(down);
+  assert.equal(h.raw(enter), true);
+  assert.match(h.text(), /Conversation with search[\s\S]*m message privately/);
+  h.key("m", "again", enter);
+  assert.deepEqual(h.direct, [["search", "again"]]);
+  h.key("q");
+  await Promise.resolve();
+  h.swarm.dismiss();
+  assert.equal(h.tray(), "");
+  h.state.members[2].state = "working";
+  h.swarm.update();
+  assert.match(h.tray(), /Worker \(search\).*working/);
+  h.swarm.dismiss();
+  h.log.pending++;
+  h.swarm.update();
+  assert.match(h.tray(), /1 waiting · alt\+j answer/);
+  h.swarm.dismiss();
+  h.state.done = false;
+  h.swarm.update();
+  assert.match(h.tray(), /● Swarm/);
+  h.swarm.dispose();
+});
+
+test("passive and stopped snapshots expose public history only, including disconnect during a draft", async () => {
+  for (const stopped of [true, false]) {
+    const h = harness();
+    h.state.done = true;
+    h.swarm.update();
+    const open = h.swarm.open();
+    h.key("o", "m", "secret");
+    assert.match(h.text(), /Private to @importer/);
+    h.state.stopped = stopped;
+    h.source.live = stopped; // stopped overrides even an erroneously live source
+    h.log.pending = 1;
+    h.source.transcript = () => { throw new Error("private data accessed"); };
+    h.swarm.update();
+    h.key(enter, "m", "\x1bj", enter);
+    assert.match(h.text(), /Public posts[\s\S]*importer/);
+    assert.doesNotMatch(h.text(), /secret|private|Private|answer|Transcript unavailable/);
+    assert.deepEqual(h.direct, []);
+    assert.equal(h.log.answered, 0);
+    h.key(back);
+    assert.match(h.text(), stopped ? /Stopped/ : /Read-only/);
+    h.key("q");
+    await open;
+    assert.match(h.tray(), stopped ? /Stopped/ : /Read-only/);
+    assert.doesNotMatch(h.tray(), /answer|Worker/);
+    assert.equal(h.raw(down), undefined);
+    assert.equal(h.raw(enter), undefined);
+    h.swarm.dispose();
+  }
+});
+
+test("overview counts [done] task updates, roster details and posts identify ownership, waits, workspaces and channels", async () => {
+  const h = harness();
+  h.state.channels = [{ name: "build", creator: "search", topic: "CI jobs" }, { name: "old", creator: "coordinator", archived: true }];
+  h.state.members[2].progress = "[done] verified";
+  Object.assign(h.state.members[3], { owner: "search", channels: ["build"], workspace: "branch",
+    wait: { since: 0, mentions_only: false }, progress: undefined });
+  h.post("importer", "@search [done] passed", "search");
+  h.state.posts.at(-1)!.channel = "build";
+  h.swarm.update();
+  assert.match(h.tray(), /importer #build: @search/);
+  const open = h.swarm.open();
+  assert.match(h.text(), /2 of 3 tasks done/);
+  assert.match(h.text(), /Posts · 7 total · #build · #old \(archived\)/);
+  assert.match(h.text(), /Message · #7 importer #build/);
+  h.key("o");
+  assert.match(h.text(), /owner @search · workspace branch · #build · wait: any relevant post since #0/);
+  h.key(back, shiftTab, "g", "o");
+  assert.match(h.text(), /#build · @search · CI jobs/);
+  h.key("q");
+  await open;
+  h.swarm.dispose();
 });
 
 test("80-column tray keeps a meaningful coordinator preview before optional shortcuts", () => {

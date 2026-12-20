@@ -1,0 +1,259 @@
+import assert from "node:assert/strict";
+import {
+  copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync,
+  renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test, { type TestContext } from "node:test";
+import { SessionManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { Swarm } from "../src/engine.ts";
+import { remember, verifyResume } from "../src/resume.ts";
+import { journal, journalTag, restoreBoard } from "../src/swarm-history.ts";
+import type { State } from "../src/types.ts";
+
+function board() {
+  const state = Swarm.initial("private project goal", "local/test");
+  state.members.push({ name: "api", role: "worker", model: "local/test", brief: "check api", state: "waiting",
+    owner: "coordinator", workspace: "branch", channels: ["build"], wait: { since: 0, mentions_only: false } });
+  state.channels = [{ name: "build", topic: "CI", creator: "api" }];
+  state.posts.push({ id: 1, from: "api", time: 1, text: "@coordinator [done] tested", to: ["coordinator"], channel: "build" });
+  state.pendingPosts = { coordinator: [1] };
+  return state;
+}
+
+function context(manager: SessionManager, trusted = true) {
+  return { sessionManager: manager, cwd: manager.getCwd(), isProjectTrusted: () => trusted,
+    mode: "rpc", hasUI: false } as unknown as ExtensionContext;
+}
+
+function writer(manager: SessionManager, restored?: State) {
+  const pi = { appendEntry: (tag, data) => { manager.appendCustomEntry(tag, data); } } as ExtensionAPI;
+  return journal(pi, restored);
+}
+
+function fixture(t: TestContext) {
+  const old = process.env.PI_CODING_AGENT_DIR;
+  const root = mkdtempSync(join(tmpdir(), "pi-swarm-resume-"));
+  const agent = join(root, "agent"), cwd = join(root, "project"), sessions = join(root, "sessions");
+  process.env.PI_CODING_AGENT_DIR = agent;
+  t.after(() => {
+    if (old === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = old;
+    rmSync(root, { recursive: true, force: true });
+  });
+  mkdirSync(cwd);
+  const manager = SessionManager.create(cwd, sessions);
+  const file = manager.getSessionFile()!;
+  const ctx = context(manager);
+  const state = board();
+  const save = writer(manager);
+  const append = () => { if (save(state)) remember(ctx, state); };
+  append(); // Pi has not yet flushed this session to disk.
+  assert.ok(!existsSync(file) && !existsSync(agent));
+  manager.appendMessage({ role: "user", content: "test", timestamp: 1 });
+  state.done = true;
+  append();
+  const receiptDir = join(agent, "swarm");
+  return { agent, cwd, sessions, manager, file, ctx, state, append, receiptDir };
+}
+
+test("continuation journals only new deltas, including channel changes and the terminal flag", () => {
+  const manager = SessionManager.inMemory();
+  const ctx = context(manager);
+  const state = board();
+  writer(manager)(state);
+  const restored = restoreBoard(ctx)!;
+  const save = writer(manager, restored);
+  assert.equal(save(restored), false);
+  const api = restored.members.find(m => m.name === "api")!;
+  api.channels!.length = 0;
+  api.wait!.mentions_only = true;
+  restored.channels![0].archived = true;
+  restored.pendingPosts = {};
+  restored.posts.push({ id: 2, time: 2, from: "coordinator", text: "[done] checked", to: [] });
+  restored.done = true;
+  assert.deepEqual(restoreBoard(ctx), state, "editing a resumed board must not mutate earlier frames");
+  assert.equal(save(restored), true);
+  const entry = manager.getLeafEntry();
+  assert.ok(entry?.type === "custom");
+  const data = entry.data as State & { offset: number; pendingDelta: object };
+  assert.equal(data.goal, undefined);
+  assert.equal(data.offset, 1);
+  assert.deepEqual(data.posts, restored.posts.slice(1));
+  assert.deepEqual(data.members, [api]);
+  assert.deepEqual(data.pendingDelta, { coordinator: null });
+  assert.deepEqual(restoreBoard(ctx), restored);
+  restored.channels!.push({ name: "docs", creator: "coordinator" });
+  assert.equal(save(restored), true);
+  restored.stopped = true;
+  assert.equal(save(restored), true);
+  assert.equal(manager.getEntries().length, 4);
+  assert.deepEqual(restoreBoard(ctx), restored);
+});
+
+test("a failed continuation append is retried from the same offset", () => {
+  const manager = SessionManager.inMemory();
+  const state = board();
+  writer(manager)(state);
+  let fail = true;
+  const save = journal({ appendEntry(tag, data) {
+    if (fail) throw new Error("disk full");
+    manager.appendCustomEntry(tag, data);
+  } } as ExtensionAPI, state);
+  state.posts.push({ id: 2, time: 2, from: "api", text: "new", to: [] });
+  state.channels![0].archived = true;
+  assert.throws(() => save(state), /disk full/);
+  fail = false;
+  save(state);
+  assert.deepEqual(restoreBoard(context(manager)), state);
+});
+
+test("malformed nested fields are rejected before a snapshot reaches the UI", () => {
+  for (const patch of [{ owner: "../escape" }, { channels: "build" }, { channels: [1] }, { workspace: "invalid" },
+    { wait: null }, { wait: [] }, { wait: { since: -1 } }, { wait: { mentions_only: "true" } }]) {
+    const manager = SessionManager.inMemory();
+    const state = board();
+    Object.assign(state.members.at(-1)!, patch);
+    writer(manager)(state);
+    assert.equal(restoreBoard(context(manager)), undefined);
+  }
+  for (const patch of [{ channels: [null] }, { channels: [{ name: "build", creator: "api", topic: {} }] },
+    { channels: [{ name: "build", creator: "api", archived: 1 }] }, { stopped: "false" },
+    { posts: [{ ...board().posts[0], channel: {} }] }, { cursors: { api: -1 } }]) {
+    const manager = SessionManager.inMemory();
+    manager.appendCustomEntry(journalTag, { ...board(), offset: 0, ...patch });
+    assert.equal(restoreBoard(context(manager)), undefined);
+  }
+});
+
+test("real Pi saved session verifies after reload, ordinary chat, continuation and another reload", t => {
+  const { manager, file, state, receiptDir } = fixture(t);
+  manager.appendMessage({ role: "user", content: "not a swarm turn", timestamp: 2 });
+  const reopened = SessionManager.open(file);
+  const ctx = context(reopened);
+  const restored = restoreBoard(ctx)!;
+  assert.deepEqual(restored, state);
+  const before = readFileSync(file);
+  verifyResume(ctx, restored);
+  assert.deepEqual(readFileSync(file), before);
+  const save = writer(reopened, restored);
+  assert.equal(save(restored), false);
+  restored.done = false;
+  restored.members.at(-1)!.state = "working";
+  save(restored);
+  remember(ctx, restored);
+  const next = context(SessionManager.open(file));
+  const interrupted = restoreBoard(next)!;
+  assert.equal(interrupted.members.at(-1)!.state, "paused");
+  verifyResume(next, interrupted);
+  const receipts = readdirSync(receiptDir);
+  assert.equal(receipts.length, 1);
+  const receipt = join(receiptDir, receipts[0]);
+  assert.ok(statSync(receipt).size <= 128);
+  assert.doesNotMatch(readFileSync(receipt, "utf8"), /project goal|coordinator|tested/);
+  if (process.platform !== "win32") assert.equal(statSync(receipt).mode & 0o777, 0o600);
+});
+
+test("trusted RPC reloads can continue repeatedly without keeping a State instance or creating UI", t => {
+  const { manager, file } = fixture(t);
+  for (const reload of [false, false, true]) {
+    const session = reload ? SessionManager.open(file) : manager;
+    const ctx = context(session);
+    const snapshot = restoreBoard(ctx)!;
+    verifyResume(ctx, snapshot);
+    const live = structuredClone(snapshot);
+    const save = writer(session, live);
+    live.title += "!";
+    assert.ok(save(live));
+    remember(ctx, live);
+    verifyResume(context(session), restoreBoard(ctx)!);
+  }
+  const reopened = context(SessionManager.open(file));
+  const latest = restoreBoard(reopened)!;
+  assert.match(latest.title, /!!!$/);
+  verifyResume(reopened, latest);
+});
+
+test("ephemeral, untrusted, imported and older sessions never acquire trust from restore", t => {
+  const { file, agent, cwd } = fixture(t);
+  const manager = SessionManager.inMemory(cwd);
+  const state = board();
+  writer(manager)(state);
+  for (const ctx of [context(manager), { sessionManager: {}, isProjectTrusted: () => true } as ExtensionContext]) {
+    remember(ctx, state);
+    assert.throws(() => verifyResume(ctx, state), /saved Pi session/);
+  }
+  rmSync(agent, { recursive: true });
+  const original = SessionManager.open(file);
+  const passive = restoreBoard(context(original))!;
+  remember(context(original, false), passive);
+  assert.throws(() => verifyResume(context(original, false), passive), /trusted project/);
+  assert.throws(() => verifyResume(context(original), passive), /original saved Pi session/);
+  assert.ok(!existsSync(agent));
+});
+
+test("copies, forks, replaced files, changed session IDs and different projects cannot reconnect", t => {
+  const { manager, ctx, file, cwd, sessions, state } = fixture(t);
+  const copy = join(sessions, "copy.jsonl");
+  copyFileSync(file, copy);
+  for (const other of [SessionManager.open(copy), SessionManager.forkFrom(file, cwd, sessions), SessionManager.open(file, sessions, sessions)]) {
+    const next = context(other);
+    assert.deepEqual(restoreBoard(next), state);
+    assert.throws(() => verifyResume(next, state), /original/);
+  }
+  t.mock.method(manager, "getSessionId", () => "not-original");
+  assert.throws(() => verifyResume(ctx, state), /original/);
+  t.mock.restoreAll();
+  verifyResume(ctx, state);
+  renameSync(copy, file);
+  assert.throws(() => verifyResume(ctx, state), /original/);
+});
+
+test("local proof rejects stale branches, a replaced board, edits to earlier frames and stale UI objects", t => {
+  const { manager, file, ctx, state, append } = fixture(t);
+  const snapshot = restoreBoard(ctx)!;
+  snapshot.members.at(-1)!.readOnly = false;
+  assert.throws(() => verifyResume(ctx, snapshot), /original/);
+  const original = readFileSync(file, "utf8");
+  writeFileSync(file, original.replace("check api", "edit files"));
+  const tampered = context(SessionManager.open(file));
+  assert.throws(() => verifyResume(tampered, restoreBoard(tampered)!), /original/);
+  writeFileSync(file, original);
+  const previous = manager.getLeafId()!;
+  state.stopped = true;
+  append();
+  assert.throws(() => verifyResume(ctx, restoreBoard(ctx)!), /stopped/);
+  manager.branch(previous);
+  assert.throws(() => verifyResume(ctx, restoreBoard(ctx)!), /original/);
+  writeFileSync(file, original); // even removing the newer branch from the file cannot revive it
+  const rewound = context(SessionManager.open(file));
+  assert.throws(() => verifyResume(rewound, restoreBoard(rewound)!), /original/);
+  const replacement = board();
+  writer(manager)(replacement);
+  remember(ctx, replacement);
+  verifyResume(ctx, restoreBoard(ctx)!);
+  assert.throws(() => verifyResume(rewound, restoreBoard(rewound)!), /original/);
+});
+
+test("symlink and hardlink substitution cannot redirect a receipt or session", { skip: process.platform === "win32" }, t => {
+  const { file, ctx, state, append, receiptDir } = fixture(t);
+  const receipt = join(receiptDir, readdirSync(receiptDir)[0]);
+  for (const path of [file, receipt, receiptDir]) {
+    renameSync(path, `${path}-moved`);
+    symlinkSync(`${path}-moved`, path);
+    assert.throws(() => verifyResume(ctx, state), /original/);
+    unlinkSync(path);
+    renameSync(`${path}-moved`, path);
+    verifyResume(ctx, state);
+  }
+  linkSync(file, `${file}.link`);
+  assert.throws(() => verifyResume(ctx, state), /original/);
+  unlinkSync(`${file}.link`);
+  const data = readFileSync(receipt);
+  renameSync(receipt, `${receipt}-moved`);
+  symlinkSync(`${receipt}-moved`, receipt);
+  state.title = "new title";
+  assert.throws(append, /Unsafe/);
+  assert.deepEqual(readFileSync(receipt), data);
+});

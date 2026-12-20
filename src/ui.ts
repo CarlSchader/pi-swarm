@@ -1,17 +1,23 @@
 import { CustomEditor, type ExtensionContext, type Theme } from "@earendil-works/pi-coding-agent";
 import { isKeyRelease, matchesKey, truncateToWidth, TuiAltScreen, TuiMainScreen, visibleWidth, type EditorComponent, type TUI } from "@earendil-works/pi-tui";
-import { Board, type BoardSource, single } from "./board.ts";
+import { Board, type BoardSource, boardStatus, channelLabel, connected, single, workerInfo } from "./board.ts";
 import type { State } from "./types.ts";
 
 const widget = "pi-swarm";
-const dismissible = (state: State) => state.done || !state.members.some(m => m.role === "coordinator" && m.state === "working");
-const marker = (state: State) => `${state.id}:${state.posts.at(-1)?.id ?? 0}`;
+const dismissible = (state: State) => state.stopped || state.done || !state.members.some(m => m.role === "coordinator" && m.state === "working");
+const marker = (state: State) => `${state.id}:${state.posts.at(-1)?.id ?? 0}:${state.done}:${!!state.stopped}`;
 
-function summary(state: State, agents: boolean, pending: number): string {
-  const lines = [`Swarm board "${single(state.title)}" · ${state.posts.length} posts${state.done ? " · Done" : ""}`, single(state.goal)];
-  for (const m of state.members) lines.push(`@${single(m.name)} · ${m.state} · ${single(m.model)} · ${single(m.error || m.progress || m.brief)}`);
+function summary(source: BoardSource, state: State, agents: boolean): string {
+  const status = boardStatus(source, state);
+  const pending = connected(source, state) ? source.pending() : 0;
+  const lines = [`Swarm board "${single(state.title)}" · ${state.posts.length} posts${status ? ` · ${status}` : ""}`, single(state.goal)];
+  for (const m of state.members) {
+    lines.push([`@${m.name}`, m.state, m.model, workerInfo(m), m.error || m.progress || m.brief].filter(Boolean).map(single).join(" · "));
+  }
   if (!agents) {
-    for (const post of state.posts.slice(-10)) lines.push(`#${post.id} ${single(post.from)}: ${single(post.text)}`);
+    for (const post of state.posts.slice(-10)) {
+      lines.push(`#${post.id} ${single(post.from)}${channelLabel(post)}: ${single(post.text)}`);
+    }
   }
   if (pending) lines.push(`${pending} requests waiting`);
   // truncateToWidth can append ANSI resets even to an otherwise plain string.
@@ -36,7 +42,7 @@ export class SwarmUI {
   private board?: Board;
   private busy = false;
   private disposed = false;
-  private dismissed?: string;
+  private dismissed?: { marker: string; working: Set<string>; pending: number };
   private tray?: TUI;
   private unsubscribe?: () => void;
   // Empty string selects the swarm row. Track workers by name, never by a moving row number.
@@ -54,12 +60,12 @@ export class SwarmUI {
       if (state?.id === this.board.id) this.board.update(state);
       else this.board.close();
     }
-    if (!state || marker(state) === this.dismissed) {
+    if (!state || this.stillDismissed(state)) {
       this.removeTray();
       return;
     }
     this.dismissed = undefined;
-    if (state.done || (this.selected && !this.workers(state).some(m => m.name === this.selected))) this.selected = undefined;
+    if (!connected(this.source, state) || (this.selected && !this.workers(state).some(m => m.name === this.selected))) this.selected = undefined;
     if (this.tray) {
       this.tray.requestRender();
       return;
@@ -75,11 +81,27 @@ export class SwarmUI {
     }, { placement: "belowEditor" });
   }
 
+  private stillDismissed(state: State): boolean {
+    const hidden = this.dismissed;
+    if (!hidden || marker(state) !== hidden.marker) return false;
+    if (!connected(this.source, state)) return true;
+    // A DM or a fresh approval can start work without adding a public post.
+    const pending = this.source.pending();
+    if (pending > hidden.pending) return false;
+    hidden.pending = pending;
+    for (const m of state.members) {
+      if (m.state !== "working") hidden.working.delete(m.name);
+      else if (!hidden.working.has(m.name)) return false;
+    }
+    return true;
+  }
+
   dismiss(): void {
     if (this.disposed) return;
     const state = this.source.state();
     if (!state || !dismissible(state)) return;
-    this.dismissed = marker(state);
+    const working = new Set(state.members.filter(m => m.state === "working").map(m => m.name));
+    this.dismissed = { marker: marker(state), working, pending: connected(this.source, state) ? this.source.pending() : 0 };
     this.removeTray();
   }
 
@@ -112,7 +134,7 @@ export class SwarmUI {
     const { ui, mode } = this.ctx;
     const state = this.source.state();
     if (!state) return ui.notify("No swarm in this conversation.", "info");
-    if (mode !== "tui") return ui.notify(summary(state, view === "agents", this.source.pending()), "info");
+    if (mode !== "tui") return ui.notify(summary(this.source, state, view === "agents"), "info");
     this.busy = true;
     this.selected = undefined;
     try {
@@ -127,7 +149,7 @@ export class SwarmUI {
         return this.board;
       }, { overlay: true, overlayOptions: { anchor: "top-left", width: "100%", maxHeight: "100%" } });
       // Approval dialogs use Pi's editor slot. Never present one behind the overlay.
-      if (answer && !this.disposed && this.source.state()?.id === state.id) await this.source.answer();
+      if (answer && !this.disposed && this.source.state()?.id === state.id && connected(this.source, state)) await this.source.answer();
     } catch (error) {
       if (!this.disposed) ui.notify(single(String(error)), "error");
     } finally {
@@ -139,8 +161,11 @@ export class SwarmUI {
 
   private workers(state: State) {
     // Keep the prompt usable and never offer keyboard focus to a hidden worker row.
-    if (state.done || !this.tray || this.tray.terminal.rows < 12) return [];
-    return state.members.filter(m => m.role !== "coordinator" && m.state === "working");
+    if (!this.tray || this.tray.terminal.rows < 12 || !connected(this.source, state)) return [];
+    // Keep a completed swarm compact until the user navigates its tray.
+    const expand = state.done && this.selected !== undefined;
+    return state.members.filter(m => m.role !== "coordinator" && (m.state === "working" ||
+      (expand && m.role !== "monitor" && m.state !== "killed")));
   }
 
   private handleTray(data: string): { consume: true } | undefined {
@@ -149,7 +174,7 @@ export class SwarmUI {
     if (!tui || isKeyRelease(data) || (this.selected === undefined && !down)) return;
     const state = this.source.state();
     const editor = focused(tui);
-    if (this.busy || !state || state.done || tui.hasOverlay() || !(editor instanceof CustomEditor)
+    if (this.busy || !state || !connected(this.source, state) || tui.hasOverlay() || !(editor instanceof CustomEditor)
       || !editor.focused || editor.isShowingAutocomplete() || this.ctx.ui.getEditorComponent() || this.ctx.ui.getEditorText()) {
       this.selected = undefined;
       return;
@@ -174,14 +199,16 @@ export class SwarmUI {
   private renderTray(theme: Theme, width: number): string[] {
     const state = this.source.state();
     if (!state || !this.tray || width <= 0) return [];
-    const prefix = (name: string) => (this.selected === name ? theme.fg("accent", "> ") : "  ")
-      + theme.fg(state.done ? "success" : "warning", "● ");
+    const status = boardStatus(this.source, state);
+    const live = connected(this.source, state);
+    const color = !live ? "muted" : state.done ? "success" : "warning";
+    const prefix = (name: string) => (this.selected === name ? theme.fg("accent", "> ") : "  ") + theme.fg(color, "● ");
     const post = state.posts.at(-1);
-    const pending = this.source.pending();
+    const pending = live ? this.source.pending() : 0;
     const count = ` · ${state.posts.length} posts`;
-    const lead = prefix("") + (state.done ? theme.fg("success", "Done · ") : "") + "Swarm(";
+    const lead = prefix("") + (status ? theme.fg(color, `${status} · `) : "") + "Swarm(";
     const title = single(state.title);
-    const author = post ? `  ${single(post.from)}: ` : "";
+    const author = post ? `  ${single(post.from)}${channelLabel(post)}: ` : "";
     const text = post ? single(post.text).trim() : "";
     // Reserve the author and a readable excerpt before spending columns on shortcuts.
     const preview = visibleWidth(author) + Math.min(16, visibleWidth(text));
@@ -205,7 +232,8 @@ export class SwarmUI {
     for (const m of workers.slice(first, first + 2)) {
       const name = single(m.name);
       const label = width < 60 ? `@${name}` : `Agent(worker: Swarm Worker (${name}))`;
-      lines.push(prefix(m.name) + `${label}  ` + theme.fg("muted", single(m.progress || m.brief)));
+      const progress = (state.done ? `${m.state} · ` : "") + single(m.progress || m.brief);
+      lines.push(prefix(m.name) + `${label}  ` + theme.fg("muted", progress));
     }
     if (workers.length > 2) {
       const rest = workers.length - first - 2;
