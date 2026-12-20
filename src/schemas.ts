@@ -11,6 +11,7 @@ export const manageSchema = Type.Object({
   title: Type.Optional(Type.String({ description: "Short swarm title" })),
   name: Type.Optional(Type.String({ description: "Member or group name without @" })),
   target: Type.Optional(Type.String({ description: "Member, group, or all for model/kill" })),
+  all: Type.Optional(Type.Boolean({ description: "Target all managed workers for model/kill" })),
   brief: Type.Optional(Type.String({ description: "Public assignment for add" })),
   role: Type.Optional(Type.Enum(["worker", "verifier"] as const, { type: "string" })),
   n: count,
