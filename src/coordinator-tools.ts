@@ -130,11 +130,14 @@ async function control(active: Coordinator, args: Static<typeof manage>, ctx: Ex
 export function registerCoordinatorTools(pi: ExtensionAPI, current: () => Coordinator | undefined) {
   function blocked(name: string) {
     const active = current();
-    return active && (!planningTools.has(name) || (active.headless && name === "ask_user_question"));
+    return active && (!planningTools.has(name) || (active.headless && name === "ask_user_question") ||
+      (active.swarm.state.done && names.includes(name)));
   }
   pi.on("tool_call", event => {
     if (blocked(event.toolName)) {
-      return { block: true, reason: "Delegate technical work to swarm members. You are the coordinator." };
+      return { block: true, reason: current()?.swarm.state.done
+        ? "The swarm has finished. Report results only; do not implement changes."
+        : "Delegate technical work to swarm members. You are the coordinator." };
     }
   });
 

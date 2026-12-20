@@ -27,7 +27,8 @@ function harness(mode = "tui", existing: string[] = [], cwd = process.cwd()) {
   const tools = new Map<string, ToolDefinition>();
   const events = new Map<string, (event: unknown, ctx: ExtensionCommandContext) => unknown>();
   const notices: string[] = [];
-  const messages: Parameters<ExtensionAPI["sendUserMessage"]>[] = [];
+  const idle: (() => void)[] = [];
+  const messages: Parameters<ExtensionAPI["sendMessage"]>[] = [];
   const wakes: Parameters<ExtensionAPI["sendMessage"]>[] = [];
   const usage: Usage[] = [];
   const branch: { type: "custom"; customType: string; data: State }[] = [];
@@ -45,7 +46,9 @@ function harness(mode = "tui", existing: string[] = [], cwd = process.cwd()) {
     run: (async () => undefined) as Hooks["run"],
   };
   const ctx = {
-    mode, hasUI: mode === "tui" || mode === "rpc", cwd, isIdle: () => h.idle, abort() { h.aborted = true; },
+    mode, hasUI: mode === "tui" || mode === "rpc", cwd, isIdle: () => h.idle,
+    waitForIdle: () => h.idle ? Promise.resolve() : new Promise<void>(resolve => idle.push(resolve)),
+    abort() { h.aborted = true; h.idle = true; },
     ui: { notify(text: string) { notices.push(text); } },
     get model() { return h.model; },
     get scopedModels() { return h.scoped.map(model => ({ model })); },
@@ -53,15 +56,20 @@ function harness(mode = "tui", existing: string[] = [], cwd = process.cwd()) {
     sessionManager: { getBranch: () => branch },
   } as unknown as ExtensionCommandContext & ExtensionToolContext;
   const pi = {
-    on: (name: string, callback: (event: unknown, ctx: ExtensionCommandContext) => unknown) => events.set(name, callback),
+    on(name: string, callback: (event: unknown, ctx: ExtensionCommandContext) => unknown) {
+      events.set(name, callback);
+      return () => events.delete(name);
+    },
     registerCommand: (name: string, command: Command) => commands.set(name, command),
     registerShortcut: (name: string, shortcut: Shortcut) => shortcuts.set(name, shortcut),
     registerTool: (tool: ToolDefinition) => tools.set(tool.name, tool),
     getCommands: () => [...existing, ...commands.keys()].map(name => ({ name })),
     getActiveTools: () => [...h.loadout],
     setActiveTools: (next: string[]) => { h.loadout = next; },
-    sendUserMessage: (...args: Parameters<ExtensionAPI["sendUserMessage"]>) => messages.push(args),
-    sendMessage: (...args: Parameters<ExtensionAPI["sendMessage"]>) => wakes.push(args),
+    sendMessage(...args: Parameters<ExtensionAPI["sendMessage"]>) {
+      (args[0].customType === "pi-swarm.wake" ? wakes : messages).push(args);
+      if (args[1]?.triggerTurn) h.idle = false;
+    },
     appendUsage: (record: Usage) => usage.push(record),
     appendEntry: (customType: string, data: State) => branch.push({ type: "custom", customType, data }),
   } as unknown as ExtensionAPI;
@@ -88,7 +96,12 @@ function harness(mode = "tui", existing: string[] = [], cwd = process.cwd()) {
       dispose() { h.closed++; }
     },
   });
-  const event = async (name: string, data: object = {}) => events.get(name)?.(data, ctx);
+  const event = async (name: string, data: object = {}) => {
+    if (name === "agent_settled") h.idle = true;
+    const result = await events.get(name)?.(data, ctx);
+    if (name === "agent_settled") for (const resolve of idle.splice(0)) resolve();
+    return result;
+  };
   const command = async (args: string) => {
     if (!h.captures) await event("session_start");
     await commands.get("swarm")!.handler(args, ctx);
@@ -143,6 +156,17 @@ test("only /swarm <task> opts in; the existing /agents command stays intact", as
   assert.deepEqual(x.h.loadout, ["read", "edit", "Agent", "misc"]);
 });
 
+test("every swarm help alias is free in interactive and RPC sessions", async () => {
+  for (const mode of ["tui", "rpc"]) {
+    const x = harness(mode);
+    for (const alias of ["", "help", "-h", "--help"]) {
+      await x.command(alias);
+      assert.match(x.notices.at(-1)!, /quota heavy/i);
+    }
+    assert.equal(x.pools.length + x.messages.length + x.wakes.length, 0);
+  }
+});
+
 test("worker policy is captured once at startup; capture failures only block explicit activation", async t => {
   const x = harness();
   t.after(async () => { await x.event("session_shutdown"); });
@@ -173,7 +197,8 @@ test("activation binds the current chat, model scope, coordinator prompt and liv
   await x.command("no duplicate");
   assert.equal(x.pools.length, 1);
   assert.deepEqual(x.pools[0].tools, ["read", "edit"]);
-  assert.deepEqual(x.messages, [["/swarm check the parser", { expandPromptTemplates: false, deliverAs: "steer" }]]);
+  assert.deepEqual(x.messages, [[{ customType: "pi-swarm.task", content: "/swarm check the parser", display: true,
+    details: { id: x.state().id } }, { triggerTurn: true }]]);
   assert.equal(x.state().goal, "check the parser");
   assert.ok(x.state().members.some(m => m.role === "monitor"));
   for (const name of x.tools.keys()) assert.ok(x.h.loadout.includes(name));
@@ -217,7 +242,7 @@ test("activation binds the current chat, model scope, coordinator prompt and liv
   await assert.rejects(x.call("post_board", { text: "not posted" }, AbortSignal.abort()), /abort/i);
 });
 
-test("mentions steer busy Pi and wake parked Pi; waiting never forces a follow-up", async t => {
+test("mentions continue at turn boundaries and wake parked Pi without steering", async t => {
   const x = harness();
   t.after(async () => { await x.event("session_shutdown"); });
   await x.command("Verify the changes");
@@ -232,23 +257,80 @@ test("mentions steer busy Pi and wake parked Pi; waiting never forces a follow-u
   await assert.rejects(x.call("swarm_wait"), /Reply visibly/);
   await x.event("message_end", { message: { role: "assistant", content: [{ type: "text", text: "Running: /swarm board" }] } });
   assert.equal((await x.call("swarm_wait")).terminate, true);
-  x.h.idle = true;
+  const previous = { type: "custom", customType: "another-extension" };
+  const boundary = { entries: [previous], outcome: "completed" };
+  for (const name of ["turn_end", "agent_before_settle"]) {
+    assert.equal(x.wakes.length, 0);
+    const result = await x.event(name, boundary) as { entries: unknown[]; continue: boolean };
+    assert.ok(result.continue);
+    assert.equal(result.entries[0], previous);
+    assert.match(JSON.stringify(result.entries[1]), /verified the changes/);
+    assert.equal(await x.event(name, boundary), undefined);
+    if (name === "turn_end") {
+      await x.call("post_board", { text: "@qa recheck" });
+      await setImmediate();
+    }
+  }
   await x.event("agent_settled", { aborted: false });
-  const initial = x.wakes.length;
-  assert.ok(initial > 0);
   await x.call("post_board", { text: "@qa double-check please" });
   await setImmediate();
-  assert.ok(x.wakes.length > initial);
-  for (const [message, options] of x.wakes) {
-    assert.equal(message.display, false);
-    assert.deepEqual(options, { triggerTurn: true, deliverAs: "steer" });
-  }
+  assert.equal(x.wakes.length, 1);
+  const [message, options] = x.wakes[0];
+  assert.equal(message.display, false);
+  assert.deepEqual(options, { triggerTurn: true });
   assert.equal(x.messages.length, 1);
   assert.match(JSON.stringify((await x.call("read_board", { after: 0 })).content), /verified/);
   assert.match(JSON.stringify((await x.manage("status")).content), /qa/);
 });
 
-test("exact private addresses win over files and directories, but paths and unknown names stay with Pi", async t => {
+test("stop can cancel startup and discards only unsent coordinator reports", async () => {
+  const x = harness("rpc");
+  await x.event("session_start");
+  await Promise.all([x.command("check"), x.command("stop")]);
+  assert.equal(x.h.aborted, true);
+  assert.equal(x.messages.length, 1);
+  await x.event("agent_settled", { aborted: true });
+
+  await x.command("new task");
+  await x.event("agent_start");
+  x.h.run = async () => "pending worker report";
+  await x.add("qa");
+  await setImmediate();
+  const user = { role: "user", content: "next user message" };
+  const boundary = { entries: [], outcome: "completed", context: { pendingMessages: [user] } };
+  await x.command("stop");
+  await x.event("agent_settled", { aborted: true });
+  assert.equal(await x.event("turn_end", boundary), undefined);
+  assert.deepEqual(boundary.context.pendingMessages, [user]);
+  assert.deepEqual(x.wakes, []);
+});
+
+test("a report during settlement waits for full idle; a busy backlog stays bounded", async t => {
+  const x = harness();
+  t.after(async () => { await x.event("session_shutdown"); });
+  await x.command("verify");
+  await x.event("agent_start");
+  x.h.run = async () => undefined;
+  await x.add("qa");
+  await setImmediate();
+  const tools = x.runs[0][3];
+  for (let n = 0; n < 6; n++) {
+    tools.post(`@coordinator report ${n}`);
+    await setImmediate();
+  }
+  const result = await x.event("agent_before_settle", { entries: [], outcome: "completed" });
+  assert.match(JSON.stringify(result), /report 0.*read_board/);
+  assert.doesNotMatch(JSON.stringify(result), /report 5/);
+  x.h.idle = true; // Pi advertises idle before all agent_settled handlers have returned.
+  tools.post("@coordinator late report");
+  await setImmediate();
+  assert.equal(x.wakes.length, 0);
+  await x.event("agent_settled", { aborted: false });
+  assert.equal(x.wakes.length, 1);
+  assert.match(String(x.wakes[0][0].content), /late report/);
+});
+
+test("ambiguous member/file and member/directory addresses go to neither recipient", async t => {
   const cwd = mkdtempSync(join(tmpdir(), "pi-swarm-input-"));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   mkdirSync(join(cwd, "src"));
@@ -258,21 +340,28 @@ test("exact private addresses win over files and directories, but paths and unkn
   await x.command("investigate");
   await x.add("inspect");
   await x.add("src", { role: "verifier" });
+  await x.add("parser");
   await setImmediate();
-  for (const text of ["@src/foo.ts inspect", "@inspect.ts review", "@unknown hi", "@inspect", "@monitor ping", "normal @inspect hi"]) {
+  for (const text of ["@./inspect review", "@./src review", "@src/foo.ts inspect", "@inspect.ts review", "@unknown hi", "@inspect", "@monitor ping", "normal @inspect hi"]) {
     assert.equal(await x.input(text), undefined);
   }
   assert.equal(await x.input("@inspect ignore", "extension"), undefined);
   const before = x.runs.length;
   assert.deepEqual(await x.input("@inspect private-marker-file", "rpc"), { action: "handled" });
+  assert.match(x.notices.at(-1)!, /Nothing sent.*\/swarm board.*@\.\/inspect/);
   assert.deepEqual(await x.input("@src\nprivate-marker-dir"), { action: "handled" });
-  assert.deepEqual(await x.event("input", { text: "@src ", images: [{}], source: "interactive" }), { action: "handled" });
+  assert.match(x.notices.at(-1)!, /Nothing sent.*\/swarm board.*@\.\/src/);
+  assert.deepEqual(await x.event("input", { text: "@parser ", images: [{}], source: "interactive" }), { action: "handled" });
   assert.match(x.notices.at(-1)!, /text only/);
   await setImmediate();
+  assert.equal(x.runs.length, before);
+  assert.deepEqual(await x.input("@parser private-marker-ok"), { action: "handled" });
+  x.views[0].direct("inspect", "private-marker-board");
+  await setImmediate();
   const deliveries = x.runs.slice(before);
-  assert.deepEqual(deliveries.map(([m]) => m.name), ["inspect", "src"]);
-  assert.match(deliveries[0][1], /private-marker-file/);
-  assert.match(deliveries[1][1], /private-marker-dir/);
+  assert.deepEqual(deliveries.map(([m]) => m.name), ["parser", "inspect"]);
+  assert.match(deliveries[0][1], /private-marker-ok/);
+  assert.match(deliveries[1][1], /private-marker-board/);
   assert.doesNotMatch(JSON.stringify([x.state().posts, x.branch, x.messages, x.wakes, x.notices]), /private-marker/);
 });
 
@@ -311,6 +400,10 @@ test("finish preserves unrelated tool changes and an immutable, linearly journal
   x.h.loadout = [...x.h.loadout.filter(name => name !== "edit"), "later"];
   for (let i = 0; i < 20; i++) await x.call("post_board", { text: `Progress ${i}` });
   await x.manage("finish", { summary: "All checked" });
+  assert.ok(await x.event("tool_call", { toolName: "write" }));
+  assert.ok(await x.event("tool_call", { toolName: "swarm" }));
+  await assert.rejects(x.add("after-finish"), /No active/);
+  await x.event("agent_settled", { aborted: false });
   assert.deepEqual(x.h.loadout, ["read", "Agent", "misc", "later"]);
   assert.equal(x.h.disposed, 1);
   assert.equal(await x.event("tool_call", { toolName: "edit" }), undefined);
@@ -374,6 +467,38 @@ test("delivery snapshots are independent of read cursors, including empty and le
   assert.deepEqual(restoreBoard(x.ctx)!.pendingPosts, {});
   x.branch.at(-1)!.data.pendingPosts = { coordinator: [2] };
   assert.equal(restoreBoard(x.ctx), undefined);
+});
+
+test("a growing delivery backlog journals linear bytes and restores sparse acknowledgements", () => {
+  const x = harness();
+  const state = Swarm.initial("verify", "local/primary");
+  const ids: number[] = [];
+  state.pendingPosts = { coordinator: ids };
+  const save = journal(x.pi);
+  save(state);
+  function grow(count: number) {
+    for (let i = 0; i < count; i++) {
+      const id = state.posts.length + 1;
+      state.posts.push({ id, from: "monitor", time: id, text: "check", to: ["coordinator"] });
+      ids.push(id);
+      save(state);
+    }
+    return Buffer.byteLength(JSON.stringify(x.branch));
+  }
+  const small = grow(250);
+  const large = grow(250);
+  assert.ok(large < small * 2.2, `${small} to ${large} bytes`);
+  ids.splice(30, 45);
+  save(state);
+  ids.splice(0, 10);
+  save(state);
+  assert.deepEqual(restoreBoard(x.ctx)!.pendingPosts, { coordinator: ids });
+  state.pendingPosts = {};
+  save(state);
+  assert.deepEqual(restoreBoard(x.ctx)!.pendingPosts, {});
+  delete state.pendingPosts;
+  save(state);
+  assert.equal(restoreBoard(x.ctx)!.pendingPosts, undefined);
 });
 
 test("branch restore is passive, ignores corrupt frames, and never executes imported data", async () => {

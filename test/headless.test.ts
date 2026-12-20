@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -10,20 +10,24 @@ import test, { type TestContext } from "node:test";
 
 const root = dirname(import.meta.dirname);
 const pi = join(root, "node_modules/.bin/pi");
-type Reply = string | [string, object];
+type Call = [string, object];
+type Reply = string | Call | Call[];
 const add: Reply = ["swarm", { action: "add", name: "qa", role: "verifier", brief: "Check the file", model: "local/review" }];
 const park: Reply = ["swarm_wait", {}];
 
 // A local scripted completions endpoint; no credentials, user configuration, or external calls.
-async function run(t: TestContext, mode: "print" | "json", task: string, lead: Reply[], review: Reply[] = []) {
+async function run(t: TestContext, mode: "print" | "json", task: string, lead: Reply[], review: Reply[] = [], resume = false) {
   const home = mkdtempSync(join(tmpdir(), "pi-swarm-headless-"));
-  const requests: { model: string; history: string }[] = [];
+  let interrupt: () => void;
+  const requests: { model: string; history: string; tools: string[] }[] = [];
   const server = createServer(async (req, res) => {
-    const { model, messages } = await json(req) as { model: string; messages: unknown[] };
-    requests.push({ model, history: JSON.stringify(messages) });
+    const { model, messages, tools = [] } = await json(req) as {
+      model: string; messages: unknown[]; tools?: { function: { name: string } }[];
+    };
+    requests.push({ model, history: JSON.stringify(messages), tools: tools.map(tool => tool.function.name) });
     const reply = (model === "lead" ? lead : review).shift();
     if (reply === "interrupt") {
-      child.kill("SIGINT"); // Keep this worker request outstanding until Pi aborts it.
+      interrupt(); // Keep this worker request outstanding until Pi aborts it.
       return;
     }
     if (reply === undefined) {
@@ -31,10 +35,11 @@ async function run(t: TestContext, mode: "print" | "json", task: string, lead: R
       res.end(JSON.stringify({ error: { message: "scripted model error" } }));
       return;
     }
-    const tool_calls = typeof reply === "string" ? [] : [{
-      index: 0, id: `call_${requests.length}`, type: "function",
-      function: { name: reply[0], arguments: JSON.stringify(reply[1]) },
-    }];
+    const calls = typeof reply === "string" ? [] : Array.isArray(reply[0]) ? reply as Call[] : [reply as Call];
+    const tool_calls = calls.map(([name, args], index) => ({
+      index, id: `call_${requests.length}_${index}`, type: "function",
+      function: { name, arguments: JSON.stringify(args) },
+    }));
     const delta = { role: "assistant", content: typeof reply === "string" ? reply : "", tool_calls };
     const choices = [{ index: 0, delta, finish_reason: tool_calls.length ? "tool_calls" : "stop" }];
     res.writeHead(200, { "Content-Type": "text/event-stream" });
@@ -52,18 +57,32 @@ async function run(t: TestContext, mode: "print" | "json", task: string, lead: R
     api: "openai-completions", baseUrl: `http://127.0.0.1:${address.port}/v1`, apiKey: "unused",
     models: [{ id: "lead" }, { id: "review" }],
   } } }));
-  const child = spawn(pi, [
-    ...(mode === "print" ? ["-p"] : ["--mode", "json"]), "--model", "local/lead", "--no-session",
-    "--no-approve", "--no-context-files", "--no-skills", "--no-extensions", "-e", root,
-    "-e", join(import.meta.dirname, "fixtures/headless.ts"), `/swarm ${task}`,
-  ], {
-    cwd: home, stdio: ["ignore", "pipe", "pipe"], timeout: 12_000,
-    env: { HOME: home, TMPDIR: home, PATH: dirname(process.execPath),
-      PI_CODING_AGENT_DIR: home, PI_SWARM_PI: pi, PI_OFFLINE: "1" },
-  });
-  const [stdout, stderr, [code, signal]] = await Promise.all([text(child.stdout), text(child.stderr), once(child, "close")]);
-  assert.equal(signal, null, stderr);
-  return { stdout, stderr, code, requests };
+  // Pi migrates JSONL files out of the agent root on startup. Keep the resume path stable.
+  const file = join(home, "saved", "prior.jsonl");
+  async function launch(command: string) {
+    const child = spawn(pi, [
+      ...(mode === "print" ? ["-p"] : ["--mode", "json"]), "--model", "local/lead",
+      ...(resume ? ["--session", file] : ["--no-session"]),
+      "--no-approve", "--no-context-files", "--no-skills", "--no-extensions", "-e", root,
+      "-e", join(import.meta.dirname, "fixtures/headless.ts"), `/swarm ${command}`,
+    ], {
+      cwd: home, stdio: ["ignore", "pipe", "pipe"], timeout: 12_000,
+      env: { HOME: home, TMPDIR: home, PATH: dirname(process.execPath),
+        PI_CODING_AGENT_DIR: home, PI_SWARM_PI: pi, PI_OFFLINE: "1" },
+    });
+    interrupt = () => child.kill("SIGINT");
+    const [stdout, stderr, [code, signal]] = await Promise.all([text(child.stdout), text(child.stderr), once(child, "close")]);
+    assert.equal(signal, null, stderr);
+    return { stdout, stderr, code, requests, home };
+  }
+  if (resume) {
+    lead.unshift("Unrelated prior answer");
+    const prior = await launch("Saved project");
+    assert.equal(prior.stdout.trim(), "Unrelated prior answer", prior.stderr);
+    assert.ok(existsSync(file));
+    requests.length = 0;
+  }
+  return launch(task);
 }
 
 for (const mode of ["print", "json"] as const) {
@@ -87,12 +106,38 @@ for (const mode of ["print", "json"] as const) {
   });
 }
 
+test("Pi blocks writes alongside finish and while reporting; settlement releases the gate", async t => {
+  const write: Call = ["write", { path: "forbidden", content: "no" }];
+  const result = await run(t, "print", "check", [
+    [["swarm", { action: "finish", summary: "No changes" }], write], write, "Draft report", "Final report",
+  ]);
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(existsSync(join(result.home, "forbidden")), false);
+  const [initial, report, retry, unrelated] = result.requests;
+  assert.ok(initial.tools.includes("swarm"));
+  for (const step of [report, retry]) {
+    assert.ok(!step.tools.some(n => ["swarm", "post_board", "read_board", "swarm_wait", "write", "bash", "edit"].includes(n)));
+    assert.match(step.history, /Report results only/);
+  }
+  assert.ok(unrelated.tools.includes("write") && !unrelated.tools.includes("swarm"));
+});
+
 test("headless help and board make no model requests", async t => {
   const help = await run(t, "print", "help", []);
   assert.match(help.stdout, /quota heavy/i);
   const board = await run(t, "json", "board", []);
   assert.match(board.stdout, /No swarm on this branch/);
   assert.equal(help.requests.length + board.requests.length, 0);
+});
+
+test("resumed print info commands never replay the previous assistant answer", async t => {
+  for (const [task, expected] of [["board", /Swarm: Saved project/], ["help", /quota heavy/i], ["stop", /^No active swarm\.$/]] as const) {
+    const result = await run(t, "print", task, [], [], true);
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stdout.trim(), expected, result.stderr);
+    assert.doesNotMatch(result.stdout, /Unrelated prior answer/);
+    assert.equal(result.requests.length, 0);
+  }
 });
 
 test("print exits on plain replies, impossible waits, provider failures, and interrupts while parked", async t => {
