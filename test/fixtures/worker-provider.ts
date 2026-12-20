@@ -28,6 +28,43 @@ export default function offline(pi: ExtensionAPI) {
         ], { stopReason: "toolUse" }),
         fauxAssistantMessage(fauxToolCall("swarm_wait", {}), { stopReason: "toolUse" }),
       ]);
+    } else if (request === "report") {
+      faux.setResponses([
+        fauxAssistantMessage([
+          fauxToolCall("post_message", { text: "@api [done] verified", progress: "checked", channel: "checks" }),
+          fauxToolCall("swarm_wait", { since: 7, mentions_only: false }),
+        ], { stopReason: "toolUse" }),
+        fauxAssistantMessage("follow-up after failed report"),
+      ]);
+    } else if (request === "manage") {
+      faux.setResponses([
+        fauxAssistantMessage([
+          fauxToolCall("read_board", { since: 2, limit: 5, seqs: [3, 5], status: true, channel: "checks" }),
+          fauxToolCall("swarm", { action: "add", name: "review", n: 2, brief: "check", fork: "api", workspace: "branch", channels: ["checks"] }),
+          fauxToolCall("swarm", { action: "channel", op: "subscribe", channel: "checks" }),
+          fauxToolCall("swarm", { action: "kill", target: "peer" }),
+          fauxToolCall("swarm", { action: "title", title: "forbidden" }),
+          fauxToolCall("swarm", { action: "finish", summary: "forbidden" }),
+        ], { stopReason: "toolUse" }),
+        fauxAssistantMessage(fauxToolCall("swarm_wait", { mentions_only: true }), { stopReason: "toolUse" }),
+      ]);
+    } else if (request === "invalid") {
+      faux.setResponses([
+        fauxAssistantMessage([
+          fauxToolCall("swarm", { action: "add", name: "spoof", brief: "check" }),
+          fauxToolCall("post_message", { text: "spoof" }),
+          fauxToolCall("read_board", {}),
+          fauxToolCall("swarm_wait", {}),
+        ], { stopReason: "toolUse" }),
+        fauxAssistantMessage("invalid inputs rejected"),
+      ]);
+    } else if (request === "delegate") {
+      faux.setResponses([
+        fauxAssistantMessage(fauxToolCall("swarm", {
+          action: "add", name: "helper", brief: "inspect", workspace: "inherit", readOnly: false,
+        }), { stopReason: "toolUse" }),
+        fauxAssistantMessage("delegated"),
+      ]);
     } else if (request === "continue") {
       faux.setResponses([fauxAssistantMessage("intermediate"), fauxAssistantMessage("final")]);
     } else if (request === "draft") {
@@ -59,6 +96,13 @@ export default function offline(pi: ExtensionAPI) {
     }
   });
   pi.on("tool_call", async (event, ctx) => {
+    if (request === "invalid") {
+      // Pi does not revalidate mutations made here. The parent must do so.
+      if (event.toolName === "swarm") event.input.actor = "coordinator";
+      if (event.toolName === "post_message") event.input.channel = ["checks"];
+      if (event.toolName === "read_board") event.input.seqs = [-1];
+      if (event.toolName === "swarm_wait") event.input.mentions_only = "false";
+    }
     if (request === "approve" && event.toolName === "status") {
       const allowed = await ctx.ui.confirm("Allow status?", "Check \x1b[2Jrequest");
       if (!allowed) return { block: true, reason: "Blocked by permission gate" };

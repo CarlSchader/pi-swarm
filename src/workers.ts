@@ -6,7 +6,7 @@ import {
   getAgentDir, SessionManager, type ExtensionContext, type RpcExtensionUIResponse,
 } from "@earendil-works/pi-coding-agent";
 import { boardTools } from "./member.ts";
-import type { BoardTools, Member } from "./types.ts";
+import type { BoardTools, Member, Workspace } from "./types.ts";
 import { runPi, visibleText, type Dialog, type UsageRecord } from "./worker-rpc.ts";
 import type { WorkerPolicy } from "./worker-policy.ts";
 import { discard, isolate } from "./workspace.ts";
@@ -58,6 +58,34 @@ function sessionFile(dir: string) {
   return file;
 }
 
+// CLI --fork copies the entire session file, including abandoned branches,
+// extension state and the coordinator's loadout. Fork only the active, edited
+// conversation from Pi itself. No board-provided value is a session path.
+function forkCoordinator(ctx: ExtensionContext, cwd: string, dir: string, id: string) {
+  const parentSession = ctx.sessionManager?.getSessionFile();
+  const stat = parentSession && lstatSync(parentSession, { throwIfNoEntry: false });
+  if (!parentSession || !stat || !stat.isFile() || stat.nlink !== 1) {
+    throw new Error("Forking @coordinator requires a saved Pi conversation (not --no-session)");
+  }
+  const messages = ctx.sessionManager.buildSessionProjection().messages.filter(m => m.role !== "system");
+  const last = messages.at(-1);
+  // The add call itself has no tool result yet and belongs to the lead.
+  if (last?.role === "assistant" && last.content.some(part => part.type === "toolCall")) messages.pop();
+  const child = SessionManager.create(cwd, dir, { id, parentSession });
+  for (const message of messages) {
+    if (message.role === "compactionSummary" || message.role === "branchSummary") {
+      child.appendMessage({ role: "user", content: `Earlier conversation summary: ${message.summary}`, timestamp: message.timestamp });
+    } else if (message.role === "custom") {
+      child.appendMessage({ role: "user", content: message.content, timestamp: message.timestamp });
+    } else if (message.role === "toolResult") {
+      child.appendMessage({ ...message, details: undefined, nestedCalls: undefined });
+    } else if (message.role !== "bashExecution" || !message.excludeFromContext) child.appendMessage(message);
+  }
+  const recording = sessionFile(dir);
+  if (!recording) throw new Error("No coordinator conversation to fork on this branch");
+  return recording;
+}
+
 function record(lines: string[], message: AgentMessage) {
   if (message.role !== "assistant" && message.role !== "user" && message.role !== "toolResult") return;
   const text = visibleText(message).trim();
@@ -104,6 +132,7 @@ export class Workers {
   private readonly options: Options;
   private readonly running = new Map<string, { controller: AbortController; done: Promise<string | undefined> }>();
   private readonly removed = new Map<string, Promise<void>>();
+  private readonly limits = new Map<string, { workspace: Workspace; readOnly: boolean }>();
   private readonly logs = new Map<string, string[]>();
   private readonly questions = new Set<Question>();
   private answering?: Question;
@@ -134,11 +163,22 @@ export class Workers {
 
   private async start(member: Member, prompt: string, signal: AbortSignal, board: BoardTools) {
     signal.throwIfAborted();
-    const { name, role, model, readOnly, isolated, forkFrom } = member;
+    const { name, role, model, forkFrom, owner = "coordinator" } = member;
     if ((role !== "worker" && role !== "verifier") || typeof name !== "string" || !validName.test(name) ||
+        typeof owner !== "string" || !validName.test(owner) || owner === name ||
         (forkFrom !== undefined && (typeof forkFrom !== "string" || !validName.test(forkFrom) || forkFrom === name))) {
       throw new Error("Invalid worker");
     }
+    if (owner !== "coordinator" && forkFrom === "coordinator") throw new Error("Helpers cannot fork @coordinator");
+    // The board persists inherited restrictions. Also enforce the actual
+    // launching parent's limits here, even if a helper omits the options.
+    const parent = this.limits.get(owner);
+    const readOnly = !!(member.readOnly || parent?.readOnly);
+    let workspace = member.workspace ?? "inherit";
+    if (!["inherit", "share", "branch"].includes(workspace)) throw new Error("Invalid workspace mode");
+    if (workspace === "inherit" && (member.isolated || parent?.workspace === "share")) workspace = "share";
+    if (parent?.workspace === "branch") workspace = "branch";
+    const isolated = workspace !== "inherit";
     const match = typeof model === "string" && /^([^-\s/][^\s/]*)\/([^-\s/][^\s]*)$/u.exec(model);
     if (!match) throw new Error("Expected a provider/model ID");
     const [, provider, modelId] = match;
@@ -149,6 +189,7 @@ export class Workers {
     }
     const core = readOnly ? ["read", "grep", "find", "ls"] : ["read", "grep", "find", "ls", "edit", "write", "bash", "powershell"];
     const tools = [...core.filter(tool => this.options.tools.includes(tool)), ...boardTools];
+    if (board.manage) tools.push("swarm");
     const { id, policy } = this.options;
     if (!policy) throw new Error("Missing worker policy from session start");
     const sessionId = `${id}-${name}-worker`;
@@ -160,25 +201,28 @@ export class Workers {
     ];
     if (thinkingLevel) args.push("--thinking", thinkingLevel);
     let recording = file;
-    if (forkFrom && !file) {
+    if (forkFrom && forkFrom !== "coordinator" && !file) {
       const source = directory(id, forkFrom);
       recording = source && sessionFile(source);
       if (!recording) throw new Error(`No conversation recorded for @${forkFrom}`);
       args.push("--fork", recording);
     }
-    const cwd = isolated ? await isolate(this.ctx.cwd, dir, signal) : this.ctx.cwd;
+    const cwd = workspace === "inherit" ? this.ctx.cwd : await isolate(this.ctx.cwd, dir, signal, workspace);
     signal.throwIfAborted();
+    const launch = policy(this.ctx, cwd);
     if (file && SessionManager.findById(cwd, sessionId, dir) !== file) throw new Error("Worker session does not match this workspace");
+    if (!file && forkFrom === "coordinator") recording = forkCoordinator(this.ctx, cwd, dir, sessionId);
     if (!this.logs.has(name)) this.logs.set(name, recording ? history(recording) : []);
     const assignment = [
-      `Swarm delivery to @${name} (${role}). Public brief from @coordinator: ${JSON.stringify(member.brief)}`,
-      role === "verifier" && "Independently inspect diffs and check tests; send actionable findings to the author and @coordinator.",
+      `Swarm delivery to @${name} (${role}). Public brief from @${owner}${file ? " (context only, do not repeat completed work)" : ""}: ${JSON.stringify(member.brief)}`,
+      member.channels?.length && `Subscribed channels (first is default): ${JSON.stringify(member.channels)}`,
+      role === "verifier" && `Independently inspect diffs and check tests; send actionable findings to the author and evidence to @${owner}.`,
       forkFrom && `Your earlier history is forked from @${forkFrom}. You are now @${name}; use status for the current roster.`,
       readOnly && "Read-only assignment: do not modify files or execute commands.",
-      isolated && `Independent working copy: ${cwd}. Keep edits here. Report the path and how to integrate changes; coordinate landing before removal.`,
+      isolated && `${workspace === "branch" ? "Independent local clone" : "Separate working copy"}: ${cwd}. Keep edits here. Report the path and how to integrate changes; coordinate landing before removal.`,
       prompt,
     ].filter(Boolean).join("\n");
-    const launch = policy(this.ctx, cwd);
+    this.limits.set(name, { workspace, readOnly });
     args.push(...launch.args, "-e", memberExtension);
     return runPi({
       name, cwd, isolated, args, policyTag: launch.tag, tools, signal, board, sessionId, model, prompt: assignment, usage: this.options.usage,

@@ -1,16 +1,20 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { SessionManager, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { Value } from "typebox/value";
+import { manageSchema } from "../src/schemas.ts";
 import type { BoardTools, Member } from "../src/types.ts";
 import type { UsageRecord } from "../src/worker-rpc.ts";
 import { capturePolicy, Workers } from "../src/workers.ts";
 
 const worker: Member = { name: "api", role: "worker", state: "working", model: "faux/first", brief: "Check API" };
-const board: BoardTools = { post: () => "posted", read: () => "no posts", status: () => "current roster" };
+const board: BoardTools = { post: () => "posted", read: () => "no posts", status: () => "current roster", manage: async () => "ok" };
+const publicTools = ["post_board", "post_message", "read_board", "status", "swarm", "swarm_wait"];
 
 function setup(t: TestContext) {
   const root = mkdtempSync(join(tmpdir(), "pi-swarm-workers-"));
@@ -42,6 +46,18 @@ function setup(t: TestContext) {
   return { workers, options, ctx, agent, settings, cwd, usage, notifications, controller, signal: controller.signal };
 }
 
+test("shared management schema accepts both spellings, never caller identity or session paths", () => {
+  for (const spec of [
+    { action: "add", name: "qa", count: 2, isolated: true, readOnly: true, forkFrom: "@api" },
+    { action: "add", name: "qa", n: 2, workspace: "branch", channels: ["team"], fork: "coordinator" },
+    { action: "channel", op: "create", channel: "team", topic: "Tests" },
+    { action: "model", target: "qa" }, { action: "kill", all: true },
+  ]) assert.ok(Value.Check(manageSchema, spec));
+  for (const spec of [{ actor: "api" }, { owner: "coordinator" }, { fork: "/tmp/session" }, { forkFrom: "../api" },
+    { workspace: "invalid" }, { n: 0 }, { count: 1.5 }]) assert.ok(!Value.Check(manageSchema, { action: "add", ...spec }));
+  assert.ok(!Value.Check(manageSchema, {}));
+});
+
 test("Pi RPC executes synchronous board tools, parks without another turn and accounts only new usage", async t => {
   const { workers, usage, signal, options, ctx } = setup(t);
   const calls: unknown[] = [];
@@ -69,6 +85,140 @@ test("Pi RPC executes synchronous board tools, parks without another turn and ac
   assert.equal(usage.length, 3);
 });
 
+test("a public report followed by wait parks in one Pi turn, but a failed report still gets feedback", async t => {
+  const { workers, signal, usage } = setup(t);
+  const calls: unknown[] = [];
+  const tools: BoardTools = {
+    ...board,
+    post(text, progress, channel) { calls.push([text, progress, channel]); return "posted"; },
+    wait(spec) { calls.push(spec); return "parked"; },
+  };
+  const helper = { ...worker, owner: "api", name: "check", channels: ["checks"] };
+  assert.equal(await workers.run(helper, "report", signal, tools), undefined);
+  assert.deepEqual(calls, [["@api [done] verified", "checked", "checks"], { since: 7, mentions_only: false }]);
+  assert.equal(usage.length, 1);
+  const logs = workers.transcript("check").join("\n");
+  assert.match(logs, /Public brief from @api/);
+  assert.match(logs, /Subscribed channels.*checks/);
+  assert.match(logs, /swarm_wait returned: parked/);
+  const failed = await workers.run(helper, "report", signal, {
+    ...tools, post() { throw new Error("archived channel"); },
+  });
+  assert.equal(failed, "follow-up after failed report");
+  assert.equal(usage.length, 3);
+  assert.match(workers.transcript("check").join("\n"), /context only, do not repeat completed work[\s\S]*archived channel/);
+});
+
+test("Pi forwards rich board queries and asynchronous helper actions to the caller-bound board", async t => {
+  const { workers, signal, usage } = setup(t);
+  const calls: unknown[] = [];
+  await workers.run(worker, "manage", signal, {
+    ...board,
+    query(spec) { calls.push(spec); return "#3 checks"; },
+    async manage(input) {
+      calls.push(input);
+      if (input.action === "kill") throw new Error("Not your helper");
+      return "managed";
+    },
+    wait(spec) { calls.push(spec); return "parked"; },
+  });
+  assert.deepEqual(calls, [
+    { since: 2, limit: 5, seqs: [3, 5], status: true, channel: "checks" },
+    { action: "add", name: "review", n: 2, brief: "check", fork: "api", workspace: "branch", channels: ["checks"] },
+    { action: "channel", op: "subscribe", channel: "checks" },
+    { action: "kill", target: "peer" },
+    { mentions_only: true },
+  ]);
+  const logs = workers.transcript("api").join("\n");
+  assert.match(logs, /#3 checks[\s\S]*managed[\s\S]*Not your helper/);
+  assert.equal(logs.match(/Coordinator-only action/g)?.length, 2);
+  assert.equal(usage.length, 2);
+});
+
+test("RPC rejects identity injection and parameters mutated after Pi validation", async t => {
+  const { workers, signal } = setup(t);
+  let calls = 0;
+  const invalid = () => { calls++; return "unexpected"; };
+  await workers.run(worker, "invalid", signal, {
+    ...board, post: invalid, query: invalid, wait: invalid, manage: async () => invalid(),
+  });
+  assert.equal(calls, 0);
+  assert.equal(workers.transcript("api").join("\n").match(/Invalid swarm board request/g)?.length, 4);
+});
+
+test("removing a worker does not wait for or send late management replies", { timeout: 8_000 }, async t => {
+  const { workers, signal, usage } = setup(t);
+  let start!: () => void, reject!: (error: Error) => void;
+  const started = new Promise<void>(resolve => { start = resolve; });
+  const late = new Promise<string>((_, fail) => { reject = fail; });
+  const run = workers.run(worker, "delegate", signal, { ...board, manage() { start(); return late; } });
+  await Promise.race([started, run.then(() => assert.fail("did not wait for management"))]);
+  const stopped = assert.rejects(run, /abort/i);
+  await workers.remove(worker.name);
+  await stopped;
+  reject(new Error("late management response"));
+  assert.equal(usage.length, 1);
+  assert.doesNotMatch(workers.transcript(worker.name).join("\n"), /delegated|late management response/);
+});
+
+test("a helper launched via the board cannot shed its parent's read-only or isolated workspace limits", async t => {
+  const { workers, signal, cwd } = setup(t);
+  execFileSync("git", ["init", "-q"], { cwd });
+  writeFileSync(join(cwd, "tracked"), "project");
+  execFileSync("git", ["add", "tracked"], { cwd });
+  const parent = { ...worker, readOnly: true, workspace: "branch" as const };
+  const owner = JSON.parse((await workers.run(parent, "inspect", signal, board))!);
+  let child: { cwd: string; tools: string[] } | undefined;
+  const result = await workers.run(parent, "delegate", signal, { ...board, async manage(input) {
+    const helper = { ...worker, owner: worker.name, name: input.name!, brief: input.brief!,
+      workspace: input.workspace, readOnly: input.readOnly };
+    child = JSON.parse((await workers.run(helper, "inspect", signal, board))!);
+    return "added";
+  } });
+  assert.equal(result, "delegated");
+  assert.ok(child);
+  assert.deepEqual(child.tools, [...publicTools, "read"].sort());
+  assert.notEqual(owner.cwd, cwd);
+  assert.notEqual(child.cwd, cwd);
+  assert.notEqual(child.cwd, owner.cwd);
+  assert.equal(execFileSync("git", ["rev-parse", "--git-common-dir"], { cwd: child.cwd, encoding: "utf8" }).trim(), ".git");
+  assert.equal(readFileSync(join(child.cwd, "tracked"), "utf8"), "project");
+});
+
+test("only the coordinator can fork its saved active Pi context; worker wakes never refork it", async t => {
+  const { workers, options, ctx, cwd, agent, signal, usage } = setup(t);
+  const child = { ...worker, forkFrom: "coordinator", readOnly: true };
+  await assert.rejects(workers.run(child, "inspect", signal, board), /saved Pi conversation/);
+  const sm = SessionManager.create(cwd, join(agent, "sessions"));
+  const user = (content: string) => sm.appendMessage({ role: "user", content, timestamp: Date.now() });
+  const base = user("draft to replace");
+  user("abandoned branch");
+  sm.branch(base);
+  sm.appendContextEdit(base, { content: "selected conversation" });
+  sm.appendMessage({ role: "bashExecution", command: "hidden command", output: "hidden output", exitCode: 0, cancelled: false,
+    truncated: false, excludeFromContext: true, timestamp: Date.now() });
+  sm.appendCustomEntry("unrelated", "extension data");
+  sm.appendCustomMessageEntry("visible", "current task", true, { secret: "private details" });
+  const source = sm.getSessionFile()!;
+  const original = readFileSync(source, "utf8");
+  const live = new Workers({ ...ctx, sessionManager: sm }, options);
+  t.after(() => live.dispose());
+  await assert.rejects(live.run({ ...child, owner: "peer" }, "inspect", signal, board), /cannot fork/);
+  await assert.rejects(live.run({ ...child, forkFrom: source }, "inspect", signal, board), /Invalid worker/);
+  const info = JSON.parse((await live.run(child, "inspect", signal, board))!);
+  assert.equal(info.identity, true);
+  assert.deepEqual(info.tools, [...publicTools, "read"].sort());
+  assert.match(info.requests.join("\n"), /selected conversation[\s\S]*current task/);
+  assert.equal(readFileSync(source, "utf8"), original);
+  user("subsequent coordinator secret");
+  const resumed = await live.run(child, "resume", signal, board);
+  assert.equal(JSON.parse(resumed!).requests.length, 4);
+  const file = SessionManager.findById(cwd, `${options.id}-api-worker`, join(agent, "swarm", options.id, "api"))!;
+  assert.equal(SessionManager.open(file).getHeader()?.parentSession, source);
+  assert.doesNotMatch(readFileSync(file, "utf8"), /extension data|private details|hidden command|draft to replace|abandoned branch|subsequent coordinator secret/);
+  assert.equal(usage.length, 2);
+});
+
 test("a killed worker can be forked into a read-only isolated verifier with a separate recording", async t => {
   const { workers, signal, cwd, notifications } = setup(t);
   mkdirSync(join(cwd, ".pi/extensions"), { recursive: true });
@@ -78,7 +228,7 @@ test("a killed worker can be forked into a read-only isolated verifier with a se
   assert.equal(first.cwd, cwd);
   assert.equal(first.trusted, false);
   assert.equal(first.thinking, "high");
-  assert.deepEqual(first.tools, ["bash", "edit", "post_board", "read", "read_board", "status", "swarm_wait"]);
+  assert.deepEqual(first.tools, [...publicTools, "bash", "edit", "read"].sort());
   await workers.remove(worker.name);
   const child = { ...worker, role: "verifier" as const, name: "check", forkFrom: "api", readOnly: true, isolated: true };
   const next = JSON.parse((await workers.run(child, "verify", signal, board))!);
@@ -86,7 +236,7 @@ test("a killed worker can be forked into a read-only isolated verifier with a se
   assert.equal(next.requests.length, 2);
   assert.match(next.requests[0], /not-a-command/);
   assert.notEqual(next.cwd, cwd);
-  assert.deepEqual(next.tools, ["post_board", "read", "read_board", "status", "swarm_wait"]);
+  assert.deepEqual(next.tools, [...publicTools, "read"].sort());
   assert.doesNotMatch(workers.transcript("api").join("\n"), /verify/);
   writeFileSync(join(next.cwd, "unlanded"), "keep me");
   const resumed = JSON.parse((await workers.run(child, "again", signal, board))!);
@@ -117,7 +267,7 @@ test("retain trusted project hooks and CLI-only extensions without granting addi
   const cliOnly = new Workers(ctx, { ...options, policy: capturePolicy(ctx), tools: [] });
   t.after(() => cliOnly.dispose());
   const result = JSON.parse((await cliOnly.run({ ...worker, name: "cli" }, "inspect", signal, board))!);
-  assert.deepEqual(result.tools, ["post_board", "read_board", "status", "swarm_wait"]);
+  assert.deepEqual(result.tools, publicTools);
 });
 
 test("explicit -e packages in empty projects and trusted local installs work without relocation", async t => {

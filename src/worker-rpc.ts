@@ -5,7 +5,8 @@ import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type {
   ExtensionAPI, JsonAgentSessionEvent, RpcCommand, RpcExtensionUIRequest, RpcExtensionUIResponse, RpcResponse,
 } from "@earendil-works/pi-coding-agent";
-import type { BoardRequest } from "./member.ts";
+import { Value } from "typebox/value";
+import { manageSchema, postSchema, readSchema, waitSchema } from "./schemas.ts";
 import type { BoardTools } from "./types.ts";
 import { workspaceEnv } from "./workspace.ts";
 
@@ -35,15 +36,30 @@ export function visibleText(message: Extract<AgentMessage, { role: "assistant" |
   return message.content.flatMap(part => part.type === "text" ? [part.text] : []).join("\n");
 }
 
-function exchange(board: BoardTools, data?: string) {
+// Revalidate at the process boundary: a Pi extension can mutate tool input
+// after Pi's schema check. Authority comes only from the bound BoardTools.
+async function exchange(board: BoardTools, data?: string) {
   try {
-    const request: BoardRequest = JSON.parse(data ?? "");
-    switch (request.method) {
-      case "post": return JSON.stringify({ text: board.post(request.text, request.progress) });
-      case "read": return JSON.stringify({ text: board.read(request.after, request.limit) });
-      case "status": return JSON.stringify({ text: board.status() });
-      default: throw new Error("Unknown board request");
-    }
+    const { method, ...args } = JSON.parse(data ?? "");
+    let text: string;
+    if (method === "post" && Value.Check(postSchema, args)) {
+      text = board.post(args.text, args.progress, args.channel);
+    } else if (method === "read" && Value.Check(readSchema, args)) {
+      if (board.query) text = board.query(args);
+      else if (args.seqs || args.channel !== undefined || args.status) throw new Error("Board queries unavailable");
+      else text = board.read(args.since ?? args.after, args.limit);
+    } else if (method === "status" && !Object.keys(args).length) {
+      text = board.status();
+    } else if (method === "wait" && Value.Check(waitSchema, args)) {
+      if (board.wait) text = board.wait(args);
+      else if (args.since !== undefined || args.mentions_only === false) throw new Error("Custom waits unavailable");
+      else text = "Waiting for the next delivery.";
+    } else if (method === "manage" && Value.Check(manageSchema, args)) {
+      if (!board.manage) throw new Error("Worker management unavailable");
+      if (args.action === "title" || args.action === "finish") throw new Error("Coordinator-only action");
+      text = await board.manage(args);
+    } else throw new Error("Invalid swarm board request");
+    return JSON.stringify({ text });
   } catch (error) {
     return JSON.stringify({ error: error instanceof Error ? error.message : String(error) });
   }
@@ -124,8 +140,9 @@ export function runPi(run: Invocation): Promise<string | undefined> {
             ready = true;
           } else if (event.method === "input" && event.title === bridge) {
             if (!prompted) return stop(new Error("Unexpected startup board request"));
-            const value = exchange(run.board, event.placeholder);
-            send({ type: "extension_ui_response", id: event.id, value });
+            void exchange(run.board, event.placeholder).then(value => {
+              if (!signal.aborted && !stopping && !drain) send({ type: "extension_ui_response", id: event.id, value });
+            }).catch(stop);
           } else if ("title" in event && event.method !== "setTitle") {
             // Pi only starts reading stdin after session_start has returned.
             if (!prompted) return stop(new Error("Pi cannot answer extension dialogs during RPC startup"));

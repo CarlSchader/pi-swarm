@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
-  existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, truncateSync, writeFileSync,
+  existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync,
 } from "node:fs";
 import { devNull, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -59,6 +59,66 @@ test("Git isolation includes staged, unstaged, deleted, untracked and symlink en
   assert.equal(git(source, "status", "--porcelain"), status);
   await assert.rejects(discard(cwd, dir), /Uncommitted/);
   assert.equal(readFileSync(join(work, "file"), "utf8"), "independent");
+});
+
+test("branch clones keep the index, dirty files and history without remotes or shared Git storage", async t => {
+  const { source, dir, signal } = project(t);
+  writeFileSync(join(source, "sub/file"), "staged");
+  git(source, "add", "sub/file");
+  writeFileSync(join(source, "sub/file"), "unstaged");
+  rmSync(join(source, "deleted"));
+  writeFileSync(join(source, "untracked"), "new");
+  writeFileSync(join(source, "ignored"), "ignored");
+  symlinkSync("sub/file", join(source, "link"));
+  const original = git(source, "status", "--porcelain");
+  const registrations = git(source, "worktree", "list", "--porcelain");
+  const cwd = join(source, "sub");
+  const work = await isolate(cwd, dir, signal, "branch");
+  const root = dirname(work);
+  assert.equal(git(root, "status", "--porcelain"), original);
+  assert.equal(git(root, "show", ":sub/file"), "staged");
+  assert.equal(readFileSync(join(root, "link"), "utf8"), "unstaged");
+  assert.equal(readFileSync(join(root, "untracked"), "utf8"), "new");
+  assert.equal(existsSync(join(root, "ignored")), false);
+  assert.equal(git(root, "remote"), "");
+  assert.equal(git(source, "worktree", "list", "--porcelain"), registrations);
+  assert.match(git(root, "branch", "--show-current"), /^swarm-/);
+  assert.equal(git(root, "rev-parse", "HEAD"), git(source, "rev-parse", "HEAD"));
+  const head = git(source, "rev-parse", "HEAD").trim();
+  const object = join(".git/objects", head.slice(0, 2), head.slice(2));
+  assert.notEqual(statSync(join(root, object)).ino, statSync(join(source, object)).ino);
+  git(root, "add", "-A");
+  git(root, "commit", "-qm", "clone only");
+  git(root, "branch", "private-work");
+  git(root, "reset", "--hard", head);
+  assert.equal(git(source, "branch", "--list", "private-work"), "");
+  assert.equal(await isolate(cwd, dir, signal, "branch"), work);
+  await assert.rejects(isolate(cwd, dir, signal, "share"), /mode changed/);
+  await assert.rejects(discard(cwd, dir), /Independent clone/);
+  assert.equal(git(root, "show", "private-work:sub/file"), "unstaged");
+  assert.equal(git(source, "status", "--porcelain"), original);
+  assert.equal(readFileSync(join(source, "sub/file"), "utf8"), "unstaged");
+});
+
+test("branch setup rejects escapes, non-repositories and substituted Git metadata", async t => {
+  const plain = project(t, false);
+  await assert.rejects(isolate(plain.source, plain.dir, plain.signal, "branch"), /require a Git repository/);
+  const { source, dir, signal } = project(t);
+  symlinkSync("../storage", join(source, "escape"));
+  await assert.rejects(isolate(source, dir, signal, "branch"), /leaves workspace/);
+  assert.equal(existsSync(join(dir, "workspace")), false);
+  rmSync(join(source, "escape"));
+  const work = await isolate(source, dir, signal, "branch");
+  git(work, "config", "core.worktree", source);
+  await assert.rejects(isolate(source, dir, signal, "branch"), /different checkout/);
+  git(work, "config", "--unset", "core.worktree");
+  writeFileSync(join(work, ".git/objects/info/alternates"), join(source, ".git/objects"));
+  await assert.rejects(isolate(source, dir, signal, "branch"), /alternate object stores/);
+  rmSync(join(work, ".git"), { recursive: true });
+  symlinkSync(join(source, ".git"), join(work, ".git"));
+  await assert.rejects(isolate(source, dir, signal, "branch"), /linked Git metadata/);
+  await assert.rejects(discard(source, dir), /linked Git metadata/);
+  assert.equal(git(source, "status", "--porcelain"), "");
 });
 
 test("an existing extensions directory cannot disguise an ignored permission hook", async t => {

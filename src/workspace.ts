@@ -5,6 +5,9 @@ import { copyFile, lstat, mkdir, readFile, readdir, readlink, realpath, rm, syml
 import { devNull } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
+import type { Workspace } from "./types.ts";
+
+type Mode = Exclude<Workspace, "inherit">;
 
 const execute = promisify(execFile);
 const maxEntries = 100_000;
@@ -21,7 +24,8 @@ export function workspaceEnv() {
 
 async function git(cwd: string, args: string[], signal?: AbortSignal) {
   const { stdout } = await execute("git", ["-c", `core.hooksPath=${devNull}`, "-c", "core.fsmonitor=false", ...args], {
-    cwd, signal, env: { ...workspaceEnv(), GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0" }, maxBuffer: 32 * 1024 ** 2,
+    cwd, signal, maxBuffer: 32 * 1024 ** 2,
+    env: { ...workspaceEnv(), GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0", GIT_ALLOW_PROTOCOL: "file", GIT_NO_LAZY_FETCH: "1" },
   });
   return stdout;
 }
@@ -129,35 +133,64 @@ async function snapshot(root: string, dest?: string, signal?: AbortSignal) {
 async function layout(cwd: string, dir: string) {
   const source = await realpath(cwd);
   const repo = await repository(source);
+  if (await realpath(dir) !== dir) throw new Error("Unsafe workspace storage path");
   const dest = join(dir, "workspace");
   if (inside(repo ?? source, dest) || inside(dest, source)) throw new Error("Swarm storage must be outside the source workspace");
   const work = join(dest, relative(repo ?? source, source));
   return { source, repo, dest, work, marker: join(dir, "workspace.json") };
 }
 
-async function verify(paths: Awaited<ReturnType<typeof layout>>) {
+// A local clone copies the dangling index tree as well as committed history.
+// Skip checkout (it could introduce links before copyTracked), remove the
+// push target, and avoid sharing writable objects with the source repository.
+async function clone(repo: string, dest: string, base: string | undefined, signal: AbortSignal) {
+  await git(repo, ["clone", "--local", "--no-hardlinks", "--no-checkout", "--origin", "origin", "--", repo, dest], signal);
+  await verifyClone(dest, signal);
+  await git(dest, ["remote", "remove", "origin"], signal);
+  await git(dest, ["symbolic-ref", "HEAD", `refs/heads/swarm-${randomUUID()}`], signal);
+  if (base) await git(dest, ["update-ref", "HEAD", base], signal);
+}
+
+async function verifyClone(dest: string, signal?: AbortSignal) {
+  const admin = join(dest, ".git");
+  const objects = join(admin, "objects");
+  if (!(await lstat(admin)).isDirectory() || await exists(join(admin, "commondir")) ||
+      await realpath(objects) !== objects || await exists(join(objects, "info/alternates"))) {
+    throw new Error("Independent clone cannot use linked Git metadata or alternate object stores");
+  }
+  if (await git(dest, ["rev-parse", "--show-toplevel"], signal) !== `${dest}\n`) {
+    throw new Error("Independent clone points to a different checkout");
+  }
+}
+
+async function verify(paths: Awaited<ReturnType<typeof layout>>, mode?: Mode, signal?: AbortSignal) {
   const { source, repo, dest, work, marker } = paths;
   if (!(await lstat(marker)).isFile() || await realpath(dest) !== dest || await realpath(work) !== work) {
     throw new Error("Unsafe workspace path");
   }
   const saved = JSON.parse(await readFile(marker, "utf8"));
   if (saved.source !== source || saved.repo !== repo) throw new Error("Workspace belongs to a different project");
-  if (repo) {
+  const stored = saved.mode ?? "share"; // existing linked worktrees predate workspace modes
+  if ((stored !== "share" && stored !== "branch") || (mode && mode !== stored)) throw new Error("Workspace mode changed");
+  if (stored === "branch") await verifyClone(dest, signal);
+  else if (repo) {
     const pointer = join(dest, ".git");
     if (!(await lstat(pointer)).isFile() || await readFile(pointer, "utf8") !== saved.gitfile) {
       throw new Error("Worktree registration changed");
     }
   }
-  return saved.fingerprint as string | undefined;
+  return { mode: stored, fingerprint: saved.fingerprint as string | undefined };
 }
 
 /** Re-open an existing member's copy on subsequent wakes and after a reload. */
-export async function isolate(cwd: string, dir: string, signal: AbortSignal): Promise<string> {
+export async function isolate(cwd: string, dir: string, signal: AbortSignal, mode: Mode = "share"): Promise<string> {
   const paths = await layout(cwd, dir);
   const { source, repo, dest, work, marker } = paths;
   signal.throwIfAborted();
+  if (mode !== "share" && mode !== "branch") throw new Error("Invalid workspace mode");
+  if (mode === "branch" && !repo) throw new Error("Branch workspaces require a Git repository");
   if (await exists(marker)) {
-    await verify(paths);
+    await verify(paths, mode, signal);
     return work;
   }
   await mkdir(dest, { mode: 0o700 }); // never adopt or overwrite an existing directory
@@ -167,20 +200,24 @@ export async function isolate(cwd: string, dir: string, signal: AbortSignal): Pr
     if (repo) {
       const index = (await git(repo, ["write-tree"], signal)).trim();
       const base = await head(repo, signal);
-      const target = base ? ["--detach", "--no-checkout", dest, base] : ["--orphan", "-b", `swarm-${randomUUID()}`, dest];
-      await git(repo, ["worktree", "add", ...target], signal);
-      gitfile = await readFile(join(dest, ".git"), "utf8");
+      if (mode === "branch") await clone(repo, dest, base, signal);
+      else {
+        const target = base ? ["--detach", "--no-checkout", dest, base] : ["--orphan", "-b", `swarm-${randomUUID()}`, dest];
+        await git(repo, ["worktree", "add", ...target], signal);
+        gitfile = await readFile(join(dest, ".git"), "utf8");
+      }
       await git(dest, ["read-tree", index], signal);
       await copyTracked(repo, dest, signal);
       await mkdir(work, { recursive: true });
     } else {
       fingerprint = await snapshot(source, dest, signal);
     }
-    await writeFile(marker, JSON.stringify({ source, repo, fingerprint, gitfile }), { mode: 0o600, flag: "wx" });
+    signal.throwIfAborted();
+    await writeFile(marker, JSON.stringify({ source, repo, mode, fingerprint, gitfile }), { mode: 0o600, flag: "wx" });
     return work;
   } catch (error) {
     // No worker has had access to this newly-created copy yet.
-    if (repo && await exists(join(dest, ".git"))) await git(repo, ["worktree", "remove", "--force", dest]);
+    if (repo && mode === "share" && await exists(join(dest, ".git"))) await git(repo, ["worktree", "remove", "--force", dest]);
     else await rm(dest, { recursive: true, force: true });
     throw error;
   }
@@ -191,7 +228,12 @@ export async function discard(cwd: string, dir: string): Promise<void> {
   if (!(await exists(join(dir, "workspace")))) return;
   const paths = await layout(cwd, dir);
   const { repo, dest, marker } = paths;
-  const fingerprint = await verify(paths);
+  const { mode, fingerprint } = await verify(paths);
+  if (mode === "branch") {
+    // Even a clean, landed HEAD says nothing about other branches, stashes,
+    // or reflogs held only in this clone. Leave its removal to the user.
+    throw new Error("Independent clone may contain local history; review and remove manually");
+  }
   if (repo) {
     const tip = await head(dest);
     if (tip) await git(repo, ["merge-base", "--is-ancestor", tip, "HEAD"]);

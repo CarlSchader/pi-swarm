@@ -1,7 +1,9 @@
 import { Type } from "typebox";
 
 const count = Type.Optional(Type.Integer({ minimum: 1, description: "Number of workers in a numbered group" }));
-const fork = Type.Optional(Type.String({ description: "Member name whose saved conversation to fork, never a path" }));
+const fork = Type.Optional(Type.String({
+  pattern: "^@?[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$", description: "Member name whose saved conversation to fork, never a path",
+}));
 const since = Type.Optional(Type.Integer({ minimum: 0, description: "Exclusive board post number" }));
 const channel = Type.Optional(Type.String({ description: "Channel name" }));
 
