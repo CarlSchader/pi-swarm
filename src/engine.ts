@@ -41,10 +41,12 @@ interface Inbox {
   contextThrough: number;
   /** Sparse reads since the last turn, independent of the contiguous cursor. */
   read: Set<number>;
+  /** Only an explicit board post replaces a worker's plain-text report. */
+  posted: boolean;
 }
 
 function inbox(start: number): Inbox {
-  return { queue: [], inFlight: 0, start, contextThrough: 0, read: new Set() };
+  return { queue: [], inFlight: 0, start, contextThrough: 0, read: new Set(), posted: false };
 }
 
 export class Swarm {
@@ -240,6 +242,7 @@ export class Swarm {
         else if (worker(m) && /^(?:@#?[\w-]+\s+)*\[done\](?:\s|$)/i.test(body)) m.progress = "done";
         if (monitor) this.armed = true;
         const post = this.publish(m.name, body, to, destination);
+        this.inbox.get(m)!.posted = true;
         this.changed();
         return `Posted #${post.id}${to.length ? ` to @${post.to.join(", @")}` : ""}.${warning}`;
       },
@@ -262,13 +265,18 @@ export class Swarm {
     this.actor(m.name);
     checkWait(spec);
     const box = this.inbox.get(m)!;
-    const since = Math.max(spec.since ?? box.start, box.contextThrough, this.cursors[m.name]);
+    let since = Math.max(spec.since ?? box.start, box.contextThrough, this.cursors[m.name]);
     const mentions_only = spec.mentions_only ?? true;
+    const { posts } = this.state;
+    // Sparse reads are transient. Persist the acknowledged prefix in the wait,
+    // stopping at the first unseen context. Addressed mail has its own queue.
+    while (since < posts.length && !context(m, posts[since], box.read)) since++;
     m.wait = { since, mentions_only };
     // Busy workers re-check in drain. Pi owns the coordinator's turn, so a late
     // registration can also find matching posts with no engine delivery in flight.
-    if (!this.active.has(m) && m.state !== "paused" && (box.queue.length ||
-        (!mentions_only && this.state.posts.slice(since).some(post => context(m, post, box.read))))) this.schedule(m);
+    if (!this.active.has(m) && m.state !== "paused" && (box.queue.length || (!mentions_only && since < posts.length))) {
+      this.schedule(m);
+    }
     this.changed();
     return `Waiting for ${mentions_only ? "a mention" : "a board post"} or direct input.`;
   }
@@ -354,11 +362,14 @@ export class Swarm {
       const start = this.state.posts.length;
       if (!direct) {
         delete m.wait;
-        inbox.read.clear();
         if (waiting) inbox.contextThrough = start;
       }
+      // Steering the busy coordinator is not the start of a new Pi turn.
+      if (m !== this.lead || m.state !== "working") {
+        inbox.start = batch?.entries.at(-1)?.id ?? start;
+        if (!direct) inbox.read.clear();
+      }
       if (worker(m) && m.progress === "done") delete m.progress;
-      inbox.start = batch?.entries.at(-1)?.id ?? start;
       inbox.inFlight = batch?.count ?? 1;
       resume = false;
       try {
@@ -366,9 +377,10 @@ export class Swarm {
           // Pi owns the coordinator turn and can steer it even when it's busy.
           this.hooks.wake(prompt);
         } else {
+          inbox.posted = false;
           const result = await this.hooks.run(m, prompt, signal, this.board(m.name));
           if (signal.aborted) return;
-          if (batch?.entries.length && !m.wait && result?.trim() && !this.state.posts.slice(start).some(p => p.from === m.name)) {
+          if (batch?.entries.length && !m.wait && !inbox.posted && result?.trim()) {
             // A worker may answer instead of posting or parking. Do not interpret
             // incidental mentions in that answer as requests to run more agents.
             const text = `@coordinator ${result.trim()}`;

@@ -269,6 +269,48 @@ test("wait skips explicitly read context and idle replies, including when Pi own
   assert.doesNotMatch(wakes[0], /already seen|parking/);
 });
 
+test("a mention during a busy coordinator turn does not hide earlier unseen context from wait", async t => {
+  const { swarm, lead, turns, wakes } = harness(t);
+  swarm.add({ name: "qa", brief: "start" });
+  await settle();
+  swarm.coordinator(true);
+  const { tools } = turns[0];
+  tools.post("already read");
+  lead.query!({ seqs: [2] });
+  tools.post("unseen context");
+  tools.post("@coordinator report");
+  await settle();
+  assert.deepEqual(wakes[0].match(/^#\d+/gm), ["#4"]);
+  lead.wait!({ mentions_only: false });
+  swarm.coordinator(false);
+  await settle();
+  assert.equal(wakes.length, 2);
+  assert.deepEqual(wakes[1].match(/^#\d+/gm), ["#3"]);
+});
+
+test("restoring an all-post wait retains sparse reads without an extra turn after a DM", async t => {
+  const live = harness(t);
+  live.swarm.add({ name: "qa", brief: "start" });
+  await settle();
+  live.lead.post("already read");
+  const { tools } = live.turns[0];
+  assert.match(tools.query!({ seqs: [2] }), /already read/);
+  tools.wait!({ mentions_only: false });
+  live.turns[0].finish();
+  await settle();
+  const restored = harness(t, structuredClone(live.snapshots.at(-1)!));
+  live.swarm.dispose();
+  restored.swarm.direct("qa", "private question");
+  await settle();
+  assert.match(restored.turns[0].prompt, /private question/);
+  restored.turns[0].finish("private answer");
+  await settle();
+  assert.equal(restored.turns.length, 1);
+  restored.lead.post("fresh context");
+  await settle();
+  assert.deepEqual(restored.turns[1].prompt.match(/^#\d+/gm), ["#3"]);
+});
+
 test("a wait never drops a queued assignment in favor of a newer since or oversized context", async t => {
   const { swarm, state, lead, turns } = harness(t);
   swarm.add({ name: "qa", brief: "start" });
@@ -425,6 +467,18 @@ test("a private correction can unblock a paused worker before a failed assignmen
   assert.equal(turns.length, 2);
   assert.equal(member("qa").state, "waiting");
   assert.doesNotMatch(JSON.stringify(state), /private/);
+});
+
+test("generating a helper brief does not suppress the parent's plain-text report to its owner", async t => {
+  const { swarm, turns, wakes, state } = harness(t);
+  swarm.add({ name: "parent", brief: "review" });
+  await settle();
+  swarm.add({ name: "helper", brief: "check one part" }, "parent");
+  turns[0].finish("parent result");
+  await settle();
+  assert.deepEqual(state.posts.slice(1).map(p => [p.from, p.to]), [["parent", ["helper"]], ["parent", ["coordinator"]]]);
+  assert.equal(wakes.length, 1);
+  assert.match(wakes[0], /parent result/);
 });
 
 test("a public final reply without a post reaches only the coordinator", async t => {
