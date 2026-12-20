@@ -130,7 +130,11 @@ test("nested fences and multiline code spans route only mentions in prose", asyn
     ["> ```sh\n> echo @all\n> ```", []],
     ["> > ````md\n> > ```sh\n> > @all\n> > ```\n> > @qa\n> > ````\n@qa-1", ["qa-1"]],
     ["> ~~~\n> @all\n@qa-2 outside the quote", ["qa-2"]],
+    ["- Example:\n  - ```ts\n    @all\n    ```\n\n@qa-1 check.", ["qa-1"]],
+    ["- Example:\n    ~~~ts\n    @all\n    ~~~\n\n@qa-1 check.", ["qa-1"]],
+    ["```md\n    ```\n@all\n```\n@qa-2 outside the fence", ["qa-2"]],
     ["Try `echo\n@all` and ``echo `@qa-2`\n@coordinator``; @qa-1 check", ["qa-1"]],
+    ["Use `npm test --\n    --watch` for local tests.\n\n@qa-1 review `@all` handling.", ["qa-1"]],
     ["```echo @all```\n@qa-2 please review", ["qa-2"]],
   ];
   for (const [text, expected] of cases) {

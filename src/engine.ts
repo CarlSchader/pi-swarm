@@ -49,30 +49,45 @@ function short(text: string, length: number): string {
 }
 
 function prose(text: string): string {
+  const paragraphs: string[] = [];
   const lines: string[] = [];
-  let fence = "";
-  let fenceDepth = 0;
+  function flush() {
+    if (!lines.length) return;
+    // Match equal backtick runs before dropping indented lines: a continuation
+    // can close a span. Keep a non-space placeholder so indentation is unchanged.
+    const plain = lines.join("\n").replace(/(?<!`)(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)/g, "`");
+    paragraphs.push(plain.replace(/^(?: {4}|\t).*$/gm, ""));
+    lines.length = 0;
+  }
+
+  let fence: { depth: number; run: string; maxIndent: number } | undefined;
   for (const raw of text.split(/\r?\n/)) {
     const prefix = raw.match(/^(?: {0,3}>[ \t]?)+/)?.[0] ?? "";
     const depth = prefix.split(">").length - 1;
     const line = raw.slice(prefix.length);
-    const marker = line.match(/^ {0,3}(?:(?:[-+*]|\d+[.)]) +)?(`{3,}|~{3,})(.*)$/);
-    if (depth < fenceDepth) fence = ""; // End of the enclosing blockquote.
+    if (fence && depth < fence.depth) fence = undefined; // End of the enclosing blockquote.
     if (fence) {
-      if (depth === fenceDepth && marker?.[1].startsWith(fence) && line.trim() === marker[1]) fence = "";
+      const close = line.match(/^( *)(`+|~+)[ \t]*$/);
+      if (depth === fence.depth && close?.[2].startsWith(fence.run) && close[1].length <= fence.maxIndent) {
+        fence = undefined;
+      }
       continue;
     }
     // A backtick fence's info string cannot contain backticks. A same-line
     // triple-backtick span is inline code, not the start of a new block.
-    if (marker && (marker[1][0] === "~" || !marker[2].includes("`"))) {
-      fence = marker[1];
-      fenceDepth = depth;
-    } else if (!/^(?: {4}|\t)/.test(line)) {
+    const marker = line.match(/^( {0,3}(?:[-+*]|\d+[.)]) +)? {0,3}(`{3,}|~{3,})(.*)$/);
+    if (marker && (marker[2][0] === "~" || !marker[3].includes("`"))) {
+      flush();
+      // The three-space allowance is relative to the list item's content.
+      fence = { depth, run: marker[2], maxIndent: (marker[1]?.length ?? 0) + 3 };
+    } else if (!line.trim()) {
+      flush();
+    } else if (lines.length || !/^(?: {4}|\t)/.test(line)) {
       lines.push(line);
     }
   }
-  // Inline code may cross lines; only an equally long run of backticks closes it.
-  return lines.join("\n").replace(/(?<!`)(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)/g, " ");
+  flush();
+  return paragraphs.join("\n");
 }
 
 function mentions(text: string): Set<string> {
