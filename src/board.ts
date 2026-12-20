@@ -202,6 +202,10 @@ export class Board implements Component {
     }
   }
 
+  private get singlePane(): boolean {
+    return this.zoom || this.host.tui.terminal.rows < 14;
+  }
+
   handleInput(data: string): void {
     if (this.closed || !this.focused) return;
     const { keys, tui, source } = this.host;
@@ -257,6 +261,10 @@ export class Board implements Component {
       this.toggleFilter(name);
     } else if (enter && roster) {
       this.showDetails = !this.showDetails;
+    } else if (enter && this.singlePane) {
+      // Only the focused pane is drawn. Keep Message reachable by Tab and on resize.
+      this.message = true;
+      this.pane = this.pane === "Posts" ? "Message" : "Posts";
     } else if (enter && this.pane === "Posts") {
       this.message = !this.message;
     } else if (matchesKey(data, "space") && this.pane === "Posts") {
@@ -387,9 +395,12 @@ export class Board implements Component {
       : post ? `Post ${this.post + 1}/${this.posts.length} (seq #${post.id} by ${single(post.from)} at ${clock(post, true)}, ${age(post)})` : "No posts";
     const hints = [["tab", "switch pane"]];
     if (this.pane === "Roster") hints.push(["enter", "details"]);
-    if (this.pane === "Message") hints.push(["[ ]", "step"]);
+    if (this.pane === "Message") {
+      if (this.singlePane) hints.push(["enter", "back to posts"]);
+      hints.push(["[ ]", "step"]);
+    }
     if (this.pane === "Posts") {
-      hints.push(["enter", this.message ? "hide message" : "show message"], ["space", this.expanded ? "collapse" : "expand"]);
+      hints.push(["enter", !this.singlePane && this.message ? "hide message" : "show message"], ["space", this.expanded ? "collapse" : "expand"]);
     }
     hints.push(["p", this.filter ? "clear" : "filter"], ["o", "open"], ["f", "follow"],
       ["z", this.zoom ? "restore" : "zoom"], ["esc", "back"], ["q", "close"]);
@@ -446,23 +457,26 @@ export class Board implements Component {
     const rows = Math.max(1, tui.terminal.rows);
     const clip = (line: string) => truncateToWidth(line, width, "…");
     if (this.conversation) return this.renderConversation(this.conversation, width, rows).map(clip);
-    const solo = this.zoom || rows < 14;
-    const tiny = rows < 7;
+    const solo = this.singlePane;
+    const tiny = rows < 9;
+    // At short heights spend the separator rows on content, not borders.
+    const separators = !tiny && (solo || rows >= 18);
     const lines = tiny ? [] : this.header(width, rows, !solo && rows >= 28);
     const border = theme.fg("border", "─".repeat(width));
-    const footer = tiny ? this.footer(width) : [border, ...this.footer(width)];
+    const footer = tiny ? this.footer(width).slice(0, Math.max(0, rows - 4)) : [border, ...this.footer(width)];
     const panes: Pane[] = solo ? [this.pane] : this.message ? ["Roster", "Posts", "Message"] : ["Roster", "Posts"];
-    let free = Math.max(1, rows - lines.length - panes.length * (tiny ? 1 : 2) - footer.length);
+    let free = Math.max(1, rows - lines.length - panes.length * (separators ? 2 : 1) - footer.length);
     for (const pane of panes) {
       let height = free;
       if (!solo && pane === "Roster") {
         height = Math.min(this.roster.length + (this.showDetails ? 4 : 0), Math.ceil(free / panes.length));
       } else if (!solo && pane === "Posts" && this.message) {
-        height = Math.min(Math.max(1, this.posts.length + (this.expanded ? 5 : 0)), Math.ceil(free / 2));
+        const share = Math.ceil(free / 2);
+        height = this.expanded ? Math.max(3, share) : Math.min(Math.max(1, this.posts.length), share);
       }
       const content = pane === "Roster" ? this.renderRoster(width, height)
         : pane === "Posts" ? this.renderPosts(width, height) : this.renderMessage(width, height);
-      if (!tiny) lines.push(border);
+      if (separators) lines.push(border);
       lines.push(...content);
       free -= content.length - 1;
     }

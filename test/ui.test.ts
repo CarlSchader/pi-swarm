@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { CustomEditor, initTheme, type ExtensionContext, type KeybindingsManager as AppKeys, type Theme } from "@earendil-works/pi-coding-agent";
 import {
-  KeybindingsManager, TUI_KEYBINDINGS, TuiAltScreen, TuiMainScreen, stripTerminalSequences, visibleWidth,
-  type Component, type EditorTheme, type OverlayHandle, type OverlayOptions, type Terminal, type TUI, type TuiInputListener,
+  Editor, KeybindingsManager, TUI_KEYBINDINGS, TuiAltScreen, TuiMainScreen, stripTerminalSequences, visibleWidth,
+  type Component, type EditorComponent, type EditorTheme, type OverlayHandle, type OverlayOptions, type Terminal, type TUI, type TuiInputListener,
 } from "@earendil-works/pi-tui";
 import type { Member, Post, State } from "../src/types.ts";
 import { SwarmUI } from "../src/ui.ts";
@@ -46,7 +46,7 @@ function harness(mode = "tui", Screen: typeof TuiMainScreen | typeof TuiAltScree
   const terminal = { columns: 125, rows: 33, hideCursor() {} };
   const tui = new Screen(terminal as Terminal);
   const editor = new CustomEditor(tui, {} as EditorTheme, keys);
-  const log = { renders: 0, overlays: 0, pending: 0, answered: 0, unmounted: 0, customEditor: false };
+  const log = { renders: 0, overlays: 0, pending: 0, answered: 0, unmounted: 0 };
   const messages: string[] = [], direct: string[][] = [];
   const transcript = ["Assistant: private report", "Tool: read internal/importer"];
   const source = {
@@ -65,9 +65,16 @@ function harness(mode = "tui", Screen: typeof TuiMainScreen | typeof TuiAltScree
   let board: Component | undefined;
   tui.requestRender = () => { log.renders++; };
   tui.setFocus(editor);
+  let prompt: EditorComponent = editor;
+  let editorFactory: ((tui: TUI, theme: EditorTheme) => EditorComponent) | undefined;
+  const setEditorComponent = (factory?: typeof editorFactory) => {
+    editorFactory = factory;
+    prompt = factory?.(tui, {} as EditorTheme) ?? editor;
+    tui.setFocus(prompt);
+  };
   const ui = {
-    getEditorText: () => editor.getText(),
-    getEditorComponent: () => log.customEditor ? () => editor : undefined,
+    getEditorText: () => prompt.getText(),
+    getEditorComponent: () => editorFactory,
     notify: (message: string) => messages.push(message),
     onTerminalInput: (handler: TuiInputListener) => {
       assert.equal(listener, undefined);
@@ -103,7 +110,7 @@ function harness(mode = "tui", Screen: typeof TuiMainScreen | typeof TuiAltScree
   const key = (...inputs: string[]) => { for (const input of inputs) board!.handleInput!(input); };
   const raw = (input: string) => listener?.(input)?.consume;
   const tray = () => plain(widget?.render(terminal.columns) ?? []);
-  return { state, source, post, swarm, messages, direct, transcript, log, tui, editor, terminal, text, frame, key, raw, tray };
+  return { state, source, post, swarm, messages, direct, transcript, log, tui, editor, setEditorComponent, terminal, text, frame, key, raw, tray };
 }
 
 test("live board follows the CLI's stacked layout, Pi Markdown, status and progress", async () => {
@@ -179,6 +186,59 @@ test("message visibility, expansion, zoom, line scrolling and bracket stepping",
   h.key("]", back);
   assert.match(h.text(), /Roster ·[\s\S]*Message · #7/);
   h.key(back, back);
+  await closed;
+});
+
+test("Enter opens and returns from the actual message in short and zoomed layouts, including resize", async () => {
+  const h = harness();
+  h.terminal.columns = 80;
+  h.terminal.rows = 12;
+  const closed = h.swarm.open();
+  assert.doesNotMatch(h.text(), /Message ·/);
+  h.key(enter);
+  assert.match(h.text(), /Message · #6[\s\S]*Branch: swarm-importer/);
+  h.key(enter);
+  assert.match(h.text(), /Posts · 6 total[\s\S]*> #6/);
+  h.key(tab);
+  assert.match(h.text(), /Message · #6/);
+  h.key(back);
+  h.terminal.rows = 24;
+  assert.match(h.text(), /Posts ·[\s\S]*Message · #6/);
+  h.key(enter);
+  assert.doesNotMatch(h.text(), /Message ·/);
+  h.terminal.columns = 120;
+  h.terminal.rows = 13;
+  assert.match(h.text(), /enter show message/);
+  h.key(enter);
+  assert.match(h.text(), /Message · #6[\s\S]*enter back to posts/);
+  h.terminal.rows = 24;
+  assert.match(h.text(), /Posts ·[\s\S]*Message · #6/);
+  h.key(back, "z", enter);
+  assert.match(h.text(), /Message · #6/);
+  assert.doesNotMatch(h.text(), /Posts ·/);
+  h.key(enter);
+  assert.match(h.text(), /Posts · 6 total/);
+  h.key("q");
+  await closed;
+});
+
+test("Space reserves visible continuation lines in short feeds across layout changes", async () => {
+  const h = harness();
+  h.terminal.columns = 80;
+  h.terminal.rows = 14;
+  h.post("search", "first line\nsecond line\nthird line");
+  const closed = h.swarm.open();
+  h.key(" ");
+  for (const rows of [14, 13, 7, 12, 15, 18, 30, 14]) {
+    h.terminal.rows = rows;
+    assert.equal(h.frame().length, rows);
+    assert.match(h.text(), /> #7.*\n    first line\n    second line/);
+    if (rows >= 14) assert.match(h.text(), /Message · #7/);
+  }
+  h.key(" ");
+  assert.match(h.text(), /> #7.*first line second line/);
+  assert.doesNotMatch(h.text(), /\n    second line/);
+  h.key("q");
   await closed;
 });
 
@@ -337,6 +397,26 @@ test("tray follows live workers, guards dismissal during coordinator turns, and 
   assert.equal(h.log.unmounted, 2);
 });
 
+test("80-column tray keeps a meaningful coordinator preview before optional shortcuts", () => {
+  const h = harness();
+  h.terminal.columns = 80;
+  h.post("coordinator", "Review changes to the importer before merging");
+  h.swarm.update();
+  const row = () => h.tray().split("\n")[0];
+  assert.match(row(), /Swarm\(search .*coordinator: Review changes.*7 posts · alt\+s board/);
+  assert.doesNotMatch(row(), /alt\+x/);
+  assert.ok(visibleWidth(row()) <= 80);
+  h.log.pending = 2;
+  h.state.title = "東京".repeat(20);
+  h.swarm.update();
+  assert.match(row(), /coordinator: Review .*7 posts · 2 waiting · alt\+j answer/);
+  assert.ok(visibleWidth(row()) <= 80);
+  h.log.pending = 0;
+  h.terminal.columns = 125;
+  assert.match(row(), /coordinator: Review changes.*alt\+s board · alt\+x dismiss/);
+  h.swarm.dispose();
+});
+
 test("Down/Enter only owns visible tray rows from a safe empty Pi editor", async () => {
   const h = harness();
   assert.equal(h.raw(down), undefined);
@@ -345,9 +425,9 @@ test("Down/Enter only owns visible tray rows from a safe empty Pi editor", async
   h.editor.setText("keep my draft");
   assert.equal(h.raw(down), undefined);
   h.editor.setText("");
-  h.log.customEditor = true;
+  h.setEditorComponent(() => h.editor);
   assert.equal(h.raw(down), undefined);
-  h.log.customEditor = false;
+  h.setEditorComponent();
   h.editor.isShowingAutocomplete = () => true;
   assert.equal(h.raw(down), undefined);
   h.editor.isShowingAutocomplete = () => false;
@@ -382,6 +462,29 @@ test("Down/Enter only owns visible tray rows from a safe empty Pi editor", async
   assert.equal(h.tui.hasOverlay(), false);
   assert.equal(h.raw(down), undefined);
   assert.equal(h.log.unmounted, 1);
+});
+
+test("explicit open accepts a replacement Editor but the tray and dialogs retain their input", async () => {
+  const h = harness();
+  h.setEditorComponent((tui, theme) => new Editor(tui, theme));
+  const replacement = h.tui.getFocusedComponent();
+  h.swarm.update();
+  assert.equal(h.raw(down), undefined);
+  assert.equal(h.raw(enter), undefined);
+  const closed = h.swarm.open();
+  assert.deepEqual(h.messages, []);
+  assert.match(h.text(), /Swarm board/);
+  h.key("q");
+  await closed;
+  assert.equal(h.tui.getFocusedComponent(), replacement);
+  const modal = { render: () => ["Allow?"], invalidate() {}, handleInput() {} };
+  h.tui.setFocus(modal);
+  await h.swarm.open();
+  assert.equal(h.log.overlays, 1);
+  assert.match(h.messages[0], /Close the current dialog/);
+  assert.equal(h.tui.getFocusedComponent(), modal);
+  assert.equal(h.raw(down), undefined);
+  h.swarm.dispose();
 });
 
 test("approval handoff closes the board first; unrelated dialogs and replacement sessions keep input", async () => {

@@ -1,5 +1,5 @@
 import { CustomEditor, type ExtensionContext, type Theme } from "@earendil-works/pi-coding-agent";
-import { isKeyRelease, matchesKey, truncateToWidth, TuiAltScreen, TuiMainScreen, visibleWidth, type TUI } from "@earendil-works/pi-tui";
+import { isKeyRelease, matchesKey, truncateToWidth, TuiAltScreen, TuiMainScreen, visibleWidth, type EditorComponent, type TUI } from "@earendil-works/pi-tui";
 import { Board, type BoardSource, single } from "./board.ts";
 import type { State } from "./types.ts";
 
@@ -21,6 +21,13 @@ function summary(state: State, agents: boolean, pending: number): string {
 // Both Pi renderers expose focus, though the smaller TUI interface doesn't require it.
 function focused(tui: TUI) {
   return tui instanceof TuiMainScreen || tui instanceof TuiAltScreen ? tui.getFocusedComponent() : undefined;
+}
+
+// getEditorComponent() exposes a factory, not the mounted instance. Check the
+// focused component's editor contract too: the factory stays set during dialogs.
+function isPrompt(target: Partial<EditorComponent>, ui: ExtensionContext["ui"]): boolean {
+  return target instanceof CustomEditor || (!!ui.getEditorComponent()
+    && typeof target.getText === "function" && typeof target.setText === "function" && typeof target.handleInput === "function");
 }
 
 export class SwarmUI {
@@ -111,7 +118,7 @@ export class SwarmUI {
     try {
       const answer = await ui.custom<boolean>((tui, theme, keys, done) => {
         const target = focused(tui);
-        if (this.disposed || tui.hasOverlay() || (target && !(target instanceof CustomEditor))) {
+        if (this.disposed || tui.hasOverlay() || (target && !isPrompt(target, ui))) {
           done(false);
           if (!this.disposed) ui.notify("Close the current dialog before opening the swarm board.", "warning");
           return { render: () => [], invalidate() {} };
@@ -172,16 +179,27 @@ export class SwarmUI {
     const post = state.posts.at(-1);
     const pending = this.source.pending();
     const count = ` · ${state.posts.length} posts`;
+    const lead = prefix("") + (state.done ? theme.fg("success", "Done · ") : "") + "Swarm(";
+    const title = single(state.title);
+    const author = post ? `  ${single(post.from)}: ` : "";
+    const text = post ? single(post.text).trim() : "";
+    // Reserve the author and a readable excerpt before spending columns on shortcuts.
+    const preview = visibleWidth(author) + Math.min(16, visibleWidth(text));
+    const minimum = Math.min(12, visibleWidth(title)) + preview;
     let hints = pending ? theme.fg("warning", ` · ${pending} waiting · alt+j answer`) : "";
-    const remaining = width - visibleWidth(hints);
-    if (remaining >= 47) hints += ` · ${theme.fg("accent", "alt+s")} board`;
-    if (dismissible(state) && remaining >= 75) hints += ` · ${theme.fg("accent", "alt+x")} dismiss`;
-    const budget = width - visibleWidth(count + hints);
-    const title = prefix("") + (state.done ? theme.fg("success", "Done · ") : "")
-      + `Swarm(${truncateToWidth(single(state.title), Math.max(4, Math.floor(budget / 2) - 5), "…")})`;
-    const latest = post ? `  ${single(post.from)}: ${single(post.text)}` : "";
-    const header = title + theme.fg("muted", truncateToWidth(latest, budget - visibleWidth(title), "…")) + theme.fg("dim", count) + hints;
-    const lines = [header];
+    let room = width - visibleWidth(lead + ")" + count + hints);
+    const shortcuts = [` · ${theme.fg("accent", "alt+s")} board`];
+    if (dismissible(state)) shortcuts.push(` · ${theme.fg("accent", "alt+x")} dismiss`);
+    for (const hint of shortcuts) {
+      const size = visibleWidth(hint);
+      if (room - size < minimum) break;
+      hints += hint;
+      room -= size;
+    }
+    const titleWidth = post ? Math.min(Math.floor(room / 2), room - preview) : room;
+    const shortTitle = truncateToWidth(title, Math.max(4, titleWidth), "…");
+    const latest = truncateToWidth(author + text, room - visibleWidth(shortTitle), "…");
+    const lines = [lead + shortTitle + ")" + theme.fg("muted", latest) + theme.fg("dim", count) + hints];
     const workers = this.workers(state);
     const first = Math.max(0, workers.findIndex(m => m.name === this.selected) - 1);
     for (const m of workers.slice(first, first + 2)) {
