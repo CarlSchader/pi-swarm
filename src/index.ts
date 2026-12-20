@@ -1,18 +1,21 @@
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { writeSync } from "node:fs";
+import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { type Coordinator, instructions, modelId, plain, registerCoordinatorTools, requireModel, setSwarmTools } from "./coordinator-tools.ts";
 import { Swarm } from "./engine.ts";
 import { journal, restoreBoard } from "./swarm-history.ts";
 import type { Hooks, State } from "./types.ts";
 import { SwarmUI } from "./ui.ts";
-import { Workers } from "./workers.ts";
+import { capturePolicy, Workers } from "./workers.ts";
 
 const help = "/swarm <task> starts a team in this chat (Preview & Quota Heavy). Each worker uses your quota. " +
   "/swarm board (Alt+S) · /swarm agents · /swarm answer (Alt+J) · /swarm stop · @name message privately";
+const headlessHelp = "/swarm <task> runs a team of named agents (Preview & Quota Heavy). Each worker uses your quota.";
 const core = new Set(["read", "edit", "write", "bash", "powershell", "find", "grep", "ls"]);
 
 type Pool = Pick<Workers, "run" | "transcript" | "pending" | "answer" | "remove" | "dispose">;
 type View = Pick<SwarmUI, "open" | "update" | "dismiss" | "dispose">;
 interface Runtime {
+  capturePolicy: typeof capturePolicy;
   Workers: new (...args: ConstructorParameters<typeof Workers>) => Pool;
   SwarmUI: new (...args: ConstructorParameters<typeof SwarmUI>) => View;
 }
@@ -21,6 +24,7 @@ interface Live extends Coordinator {
   save: (state: State) => void;
   owesReply: boolean;
   answering: boolean;
+  progress?: () => void;
 }
 
 function snapshot(state: State, view: "board" | "agents", pending: number) {
@@ -35,12 +39,19 @@ function snapshot(state: State, view: "board" | "agents", pending: number) {
   return plain(lines.join("\n")).slice(0, 20_000);
 }
 
-export default function swarmExtension(pi: ExtensionAPI, runtime: Runtime = { Workers, SwarmUI }) {
+export default function swarmExtension(pi: ExtensionAPI, runtime: Runtime = { capturePolicy, Workers, SwarmUI }) {
   if (process.env.PI_SWARM_MEMBER !== undefined) return;
 
+  let policy: ReturnType<typeof capturePolicy> | Error = new Error("Worker policy unavailable before session start.");
   let active: Live | undefined;
   let board: State | undefined;
   let ui: View | undefined;
+
+  function info(ctx: ExtensionContext, text: string) {
+    if (ctx.hasUI) return ctx.ui.notify(text);
+    if (ctx.mode === "json") pi.appendEntry("pi-swarm.info", { text });
+    else writeSync(1, `${text}\n`); // Pi redirects console output to stderr in print mode.
+  }
 
   async function answer(ctx: ExtensionContext) {
     const live = active;
@@ -75,15 +86,16 @@ export default function swarmExtension(pi: ExtensionAPI, runtime: Runtime = { Wo
   }
 
   async function open(ctx: ExtensionContext, view: "board" | "agents" = "board") {
-    if (!board) return ctx.ui.notify("No swarm on this branch. " + help);
+    if (!board) return info(ctx, "No swarm on this branch. " + (ctx.hasUI ? help : headlessHelp));
     if (ui) await ui.open(view);
-    else ctx.ui.notify(snapshot(board, view, active?.workers.pending() ?? 0));
+    else info(ctx, snapshot(board, view, active?.workers.pending() ?? 0));
   }
 
   // Revoke callbacks and tools synchronously, before waiting for child processes to exit.
   async function disconnect() {
     const previous = active;
     active = undefined;
+    previous?.progress?.();
     try {
       previous?.swarm.dispose();
       setSwarmTools(pi, false);
@@ -105,7 +117,7 @@ export default function swarmExtension(pi: ExtensionAPI, runtime: Runtime = { Wo
     const cleanup = disconnect();
     const history = restoreBoard(ctx);
     show(ctx, history);
-    if (history && !history.done) {
+    if (ctx.hasUI && history && !history.done) {
       ctx.ui.notify("Restored a read-only swarm board. No workers restarted. Use /swarm <task> to start a new team.");
     }
     await cleanup;
@@ -114,13 +126,14 @@ export default function swarmExtension(pi: ExtensionAPI, runtime: Runtime = { Wo
   function start(ctx: ExtensionContext, task: string) {
     if (active) return ctx.ui.notify("A swarm is active. Steer it in chat or use /swarm stop first.", "warning");
     if (!ctx.isIdle()) return ctx.ui.notify("Wait for Pi to finish before starting a swarm.", "warning");
+    if (policy instanceof Error) throw policy;
     const model = requireModel(ctx, ctx.model && modelId(ctx.model));
     const state = Swarm.initial(task, model);
     const tools = pi.getActiveTools().filter(name => core.has(name));
     const write = journal(pi);
     let pending = 0;
     const workers: Pool = new runtime.Workers(ctx, {
-      id: state.id, tools,
+      id: state.id, tools, policy,
       usage(record: Parameters<ExtensionAPI["appendUsage"]>[0]) {
         if (active && active.workers === workers) pi.appendUsage(record);
       },
@@ -136,6 +149,7 @@ export default function swarmExtension(pi: ExtensionAPI, runtime: Runtime = { Wo
     });
     function save(state: State) {
       if (active?.workers !== workers) return;
+      active.progress?.();
       try {
         write(state);
       } catch (error) {
@@ -160,14 +174,14 @@ export default function swarmExtension(pi: ExtensionAPI, runtime: Runtime = { Wo
     };
     const swarm = new Swarm(state, hooks);
     active = {
-      swarm, workers, save, owesReply: true, answering: false,
+      swarm, workers, save, owesReply: true, answering: false, headless: !ctx.hasUI,
       remove: name => workers.remove(name),
       async finish(summary) {
         swarm.finish(summary);
         await disconnect();
       },
       wait() {
-        if (!this.owesReply) return;
+        if (this.headless || !this.owesReply) return;
         this.owesReply = false;
         throw new Error("Reply visibly to the user before waiting. Mention /swarm board for progress.");
       },
@@ -175,7 +189,45 @@ export default function swarmExtension(pi: ExtensionAPI, runtime: Runtime = { Wo
     setSwarmTools(pi, true);
     show(ctx, swarm.state, workers);
     save(swarm.state);
-    pi.sendUserMessage(`/swarm ${task}`, { expandPromptTemplates: false, deliverAs: "steer" });
+    if (ctx.hasUI) pi.sendUserMessage(`/swarm ${task}`, { expandPromptTemplates: false, deliverAs: "steer" });
+    return active;
+  }
+
+  // Print mode reads the last assistant message and tears down Pi as soon as the command returns.
+  // Keep the command (not an agent event handler) alive across both parked and streaming turns.
+  async function runHeadless(ctx: ExtensionCommandContext, live: Live) {
+    let interrupted = false;
+    const interrupt = () => {
+      interrupted = true;
+      ctx.abort();
+      live.progress?.();
+    };
+    process.once("SIGINT", interrupt);
+    try {
+      // Unlike sendUserMessage's async input preflight, a custom trigger marks Pi busy synchronously.
+      pi.sendMessage({ customType: "pi-swarm.task", content: `/swarm ${live.swarm.state.goal}`, display: true },
+        { triggerTurn: true });
+      for (;;) {
+        await ctx.waitForIdle(); // includes steering, retries, and work deferred by agent_settled
+        if (interrupted) throw new Error("Swarm interrupted.");
+        if (active !== live) return;
+        // A wake can start another turn between Pi resolving the idle promise and our continuation.
+        if (!ctx.isIdle()) continue;
+        const last = ctx.sessionManager.buildSessionProjection().messages.at(-1);
+        if (last?.role === "assistant" && ["error", "aborted", "length"].includes(last.stopReason)) return;
+        if (!live.swarm.state.members.some(m => m.role !== "coordinator" && m.state === "working")) {
+          if (last?.role !== "assistant" || !last.content.some(c => c.type === "text" && c.text.trim())) {
+            throw new Error("Swarm stopped without a final reply: no workers are running.");
+          }
+          return;
+        }
+        await new Promise<void>(resolve => { live.progress = resolve; });
+        live.progress = undefined;
+      }
+    } finally {
+      process.off("SIGINT", interrupt);
+      if (active === live) await disconnect();
+    }
   }
 
   pi.registerCommand("swarm", {
@@ -185,8 +237,8 @@ export default function swarmExtension(pi: ExtensionAPI, runtime: Runtime = { Wo
       return matches.length ? matches.map(value => ({ value, label: value })) : null;
     },
     async handler(args, ctx) {
-      if (!ctx.hasUI) throw new Error("/swarm requires a long-lived Pi session (interactive or RPC).");
       const task = args.trim();
+      if (!ctx.hasUI && ["", "help", "-h", "--help"].includes(task)) return info(ctx, headlessHelp);
       switch (task) {
         case "": return ctx.ui.notify(help);
         case "board": case "agents": return open(ctx, task);
@@ -198,10 +250,14 @@ export default function swarmExtension(pi: ExtensionAPI, runtime: Runtime = { Wo
           return ctx.ui.notify("Swarm stopped.");
         default:
           try {
-            start(ctx, task);
+            const live = start(ctx, task);
+            if (live?.headless) await runHeadless(ctx, live);
           } catch (error) {
-            await disconnect();
-            ctx.ui.notify(plain(String(error)), "error");
+            if (active) await disconnect();
+            if (!ctx.hasUI) {
+              console.error(plain(String(error)));
+              process.exitCode = 1;
+            } else ctx.ui.notify(plain(String(error)), "error");
           }
       }
     },
@@ -211,6 +267,12 @@ export default function swarmExtension(pi: ExtensionAPI, runtime: Runtime = { Wo
   pi.registerShortcut("alt+j", { description: "Answer next swarm request", handler: answer });
 
   pi.on("session_start", async (_event, ctx) => {
+    // Never infer startup trust from project files that may have changed since the session began.
+    try {
+      policy = runtime.capturePolicy(ctx);
+    } catch (error) {
+      policy = new Error(`Could not capture swarm worker policy: ${error}`);
+    }
     // Command names are resolved after all factories have run. A duplicate would rename both to /agents:N.
     if (!pi.getCommands().some(c => /^agents(?::\d+)?$/.test(c.name))) {
       pi.registerCommand("agents", { description: "List swarm members", handler: (_args, ctx) => open(ctx, "agents") });
@@ -252,8 +314,9 @@ export default function swarmExtension(pi: ExtensionAPI, runtime: Runtime = { Wo
   pi.on("before_agent_start", event => {
     if (!active) return;
     const options = event.systemPromptOptions;
-    options.sections.pi_swarm = instructions;
-    if (options.forceSystemPrompt !== undefined) options.forceSystemPrompt += `\n\n${instructions}`;
+    const guidance = instructions(active.headless);
+    options.sections.pi_swarm = guidance;
+    if (options.forceSystemPrompt !== undefined) options.forceSystemPrompt += `\n\n${guidance}`;
   });
   pi.on("agent_start", () => active?.swarm.coordinator(true));
   pi.on("agent_settled", async event => {

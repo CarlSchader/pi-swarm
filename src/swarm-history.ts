@@ -11,13 +11,14 @@ export function journal(pi: ExtensionAPI) {
   const members = new Map<string, string>();
   const cursors = new Map<string, number>();
   return (state: State) => {
-    const { id, goal, title, done, posts } = state;
-    const header = JSON.stringify([title, done]);
+    const { id, goal, title, done, posts, pendingPosts } = state;
+    // Delivery can finish without a new post, cursor movement or a member state change.
+    const header = JSON.stringify([title, done, pendingPosts]);
     const changed = state.members.filter(m => members.get(m.name) !== JSON.stringify(m));
     const moved = Object.entries(state.cursors ?? {}).filter(([name, n]) => cursors.get(name) !== n);
     if (!changed.length && !moved.length && offset === posts.length && lastHeader === header) return;
     const entry = {
-      id, title, done, cursors: Object.fromEntries(moved), offset, members: changed, posts: posts.slice(offset),
+      id, title, done, pendingPosts, cursors: Object.fromEntries(moved), offset, members: changed, posts: posts.slice(offset),
       ...(lastHeader === undefined ? { goal } : {}),
     };
     pi.appendEntry(tag, structuredClone(entry));
@@ -64,6 +65,8 @@ export function restoreBoard(ctx: ExtensionContext): State | undefined {
     state.done = data.done;
     for (const m of data.members) members.set(m.name, { ...m });
     for (const p of data.posts) state.posts.push({ ...p, to: [...p.to] });
+    // A missing snapshot is legacy history; {} explicitly means every delivery was acknowledged.
+    state.pendingPosts = data.pendingPosts;
     if (data.cursors && typeof data.cursors === "object") {
       state.cursors ??= {};
       for (const [key, n] of Object.entries(data.cursors)) {
@@ -72,6 +75,17 @@ export function restoreBoard(ctx: ExtensionContext): State | undefined {
     }
   }
   if (!state || members.get("coordinator")?.role !== "coordinator") return;
+  const pending = state.pendingPosts;
+  if (pending !== undefined) {
+    if (!pending || typeof pending !== "object" || Array.isArray(pending)) return;
+    const { posts } = state;
+    for (const [name, ids] of Object.entries(pending)) {
+      const recipient = members.get(name);
+      if (!recipient || recipient.state === "killed" || recipient.role === "monitor" || !Array.isArray(ids) ||
+          !ids.every((id, i) => Number.isSafeInteger(id) && id > (ids[i - 1] ?? 0) && posts[id - 1]?.to.includes(name))) return;
+    }
+    state.pendingPosts = structuredClone(pending);
+  }
   state.members = [...members.values()];
   for (const m of state.members) {
     if (m.state === "working") m.state = state.done ? "waiting" : "paused";

@@ -6,7 +6,8 @@ import { setImmediate } from "node:timers/promises";
 import test from "node:test";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext, ExtensionToolContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import extension from "../src/index.ts";
-import { restoreBoard } from "../src/swarm-history.ts";
+import { journal, restoreBoard } from "../src/swarm-history.ts";
+import { Swarm } from "../src/engine.ts";
 import type { Hooks, State } from "../src/types.ts";
 import type { SwarmUI } from "../src/ui.ts";
 import type { Workers } from "../src/workers.ts";
@@ -37,13 +38,14 @@ function harness(mode = "tui", existing: string[] = [], cwd = process.cwd()) {
   const views: Source[] = [];
   const h = {
     mode, model, idle: true, aborted: false, pending: 0, answered: 0, dismissed: 0, disposed: 0, closed: 0,
+    captures: 0, policy: () => ({ args: [], tag: "startup" }), policyError: false,
     loadout: ["read", "edit", "Agent", "misc"],
     available: [model, alternate, { provider: "local", id: "excluded" }],
     scoped: [model, alternate, { provider: "local", id: "unavailable" }],
     run: (async () => undefined) as Hooks["run"],
   };
   const ctx = {
-    mode, hasUI: true, cwd, isIdle: () => h.idle, abort() { h.aborted = true; },
+    mode, hasUI: mode === "tui" || mode === "rpc", cwd, isIdle: () => h.idle, abort() { h.aborted = true; },
     ui: { notify(text: string) { notices.push(text); } },
     get model() { return h.model; },
     get scopedModels() { return h.scoped.map(model => ({ model })); },
@@ -64,6 +66,11 @@ function harness(mode = "tui", existing: string[] = [], cwd = process.cwd()) {
     appendEntry: (customType: string, data: State) => branch.push({ type: "custom", customType, data }),
   } as unknown as ExtensionAPI;
   extension(pi, {
+    capturePolicy() {
+      h.captures++;
+      if (h.policyError) throw new Error("test policy failure");
+      return h.policy;
+    },
     Workers: class {
       constructor(_ctx: ExtensionContext, options: Options) { pools.push(options); }
       run(...args: Parameters<Hooks["run"]>) { runs.push(args); return h.run(...args); }
@@ -82,7 +89,10 @@ function harness(mode = "tui", existing: string[] = [], cwd = process.cwd()) {
     },
   });
   const event = async (name: string, data: object = {}) => events.get(name)?.(data, ctx);
-  const command = async (args: string) => commands.get("swarm")!.handler(args, ctx);
+  const command = async (args: string) => {
+    if (!h.captures) await event("session_start");
+    await commands.get("swarm")!.handler(args, ctx);
+  };
   const input = (text: string, source = "interactive") => event("input", { text, source });
   const key = async (name: string) => shortcuts.get(`alt+${name}`)!.handler(ctx);
   const call = (name: string, args: object = {}, signal?: AbortSignal) =>
@@ -90,7 +100,7 @@ function harness(mode = "tui", existing: string[] = [], cwd = process.cwd()) {
   const manage = (action: string, args = {}) => call("swarm", { action, ...args });
   const add = (name: string, options = {}) => manage("add", { name, brief: "Check this work", ...options });
   const state = (): State => views.at(-1)!.state()!;
-  return { h, ctx, commands, shortcuts, tools, events, notices, messages, wakes, branch, usage, runs, pools, views,
+  return { h, pi, ctx, commands, shortcuts, tools, events, notices, messages, wakes, branch, usage, runs, pools, views,
     opened, removed, state, event, command, input, key, call, manage, add };
 }
 
@@ -131,6 +141,28 @@ test("only /swarm <task> opts in; the existing /agents command stays intact", as
   assert.match(x.notices.at(-1)!, /unavailable/i);
   assert.equal(x.pools.length + x.messages.length + x.wakes.length, 0);
   assert.deepEqual(x.h.loadout, ["read", "edit", "Agent", "misc"]);
+});
+
+test("worker policy is captured once at startup; capture failures only block explicit activation", async t => {
+  const x = harness();
+  t.after(async () => { await x.event("session_shutdown"); });
+  const startup = x.h.policy;
+  await x.event("session_start");
+  assert.equal(x.h.captures, 1);
+  x.h.policy = () => ({ args: [], tag: "changed" });
+  await x.command("check");
+  assert.equal(x.h.captures, 1);
+  assert.equal(x.pools[0].policy, startup);
+
+  const y = harness();
+  y.h.policyError = true;
+  await y.event("session_start");
+  assert.deepEqual(y.notices, []);
+  y.h.policyError = false;
+  await y.command("check");
+  assert.match(y.notices.at(-1)!, /test policy failure/);
+  assert.equal(y.h.captures, 1);
+  assert.equal(y.pools.length + y.messages.length, 0);
 });
 
 test("activation binds the current chat, model scope, coordinator prompt and live UI", async t => {
@@ -320,6 +352,28 @@ test("stop, abort, tree and shutdown abort outstanding work and invalidate old c
     await x.event("session_shutdown");
     assert.equal(x.h.disposed, 1);
   }
+});
+
+test("delivery snapshots are independent of read cursors, including empty and legacy snapshots", async () => {
+  const x = harness();
+  const save = journal(x.pi);
+  const state = Swarm.initial("verify", "local/primary");
+  state.posts.push({ id: 1, from: "monitor", time: 1, text: "@coordinator check", to: ["coordinator"] });
+  state.cursors = { coordinator: 1 };
+  delete state.pendingPosts;
+  save(state);
+  assert.equal(restoreBoard(x.ctx)!.pendingPosts, undefined);
+  state.pendingPosts = { coordinator: [1] };
+  save(state);
+  state.pendingPosts.coordinator.length = 0;
+  await x.event("session_start");
+  assert.deepEqual(x.state().pendingPosts, { coordinator: [1] });
+  assert.equal(x.pools.length + x.messages.length + x.wakes.length, 0);
+  state.pendingPosts = {};
+  save(state);
+  assert.deepEqual(restoreBoard(x.ctx)!.pendingPosts, {});
+  x.branch.at(-1)!.data.pendingPosts = { coordinator: [2] };
+  assert.equal(restoreBoard(x.ctx), undefined);
 });
 
 test("branch restore is passive, ignores corrupt frames, and never executes imported data", async () => {
