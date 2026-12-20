@@ -6,6 +6,7 @@ import {
   getAgentDir, SessionManager, type ExtensionContext, type RpcExtensionUIResponse,
 } from "@earendil-works/pi-coding-agent";
 import { boardTools } from "./member.ts";
+import { coordinatorSessionStat } from "./resume.ts";
 import type { BoardTools, Member, Workspace } from "./types.ts";
 import { runPi, visibleText, type Dialog, type UsageRecord } from "./worker-rpc.ts";
 import type { WorkerPolicy } from "./worker-policy.ts";
@@ -82,8 +83,7 @@ function sessionFile(dir: string) {
 // conversation from Pi itself. No board-provided value is a session path.
 function captureCoordinator(ctx: ExtensionContext) {
   const parentSession = ctx.sessionManager?.getSessionFile();
-  const stat = parentSession && lstatSync(parentSession, { throwIfNoEntry: false });
-  if (!parentSession || !stat || !stat.isFile() || stat.nlink !== 1) {
+  if (!parentSession || !coordinatorSessionStat(parentSession)) {
     throw new Error("Forking @coordinator requires a saved Pi conversation (not --no-session)");
   }
   const messages = ctx.sessionManager.buildSessionProjection().messages.filter(m => m.role !== "system");

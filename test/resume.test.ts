@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import {
-  copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync,
-  renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync,
+  chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync,
+  realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { SessionManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -33,17 +33,22 @@ function writer(manager: SessionManager, restored?: State) {
   return journal(pi, restored);
 }
 
-function fixture(t: TestContext) {
-  const old = process.env.PI_CODING_AGENT_DIR;
-  const root = mkdtempSync(join(tmpdir(), "pi-swarm-resume-"));
+function sandbox(t: TestContext) {
+  const old = process.env;
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "pi-swarm-resume-")));
   const agent = join(root, "agent"), cwd = join(root, "project"), sessions = join(root, "sessions");
-  process.env.PI_CODING_AGENT_DIR = agent;
+  const stateHome = join(root, "state");
+  process.env = { ...old, PI_CODING_AGENT_DIR: agent, XDG_STATE_HOME: stateHome };
   t.after(() => {
-    if (old === undefined) delete process.env.PI_CODING_AGENT_DIR;
-    else process.env.PI_CODING_AGENT_DIR = old;
+    process.env = old;
     rmSync(root, { recursive: true, force: true });
   });
   mkdirSync(cwd);
+  return { agent, cwd, sessions, stage: join(stateHome, "agent-session-sync", "stage", "pi") };
+}
+
+function fixture(t: TestContext) {
+  const { agent, cwd, sessions } = sandbox(t);
   const manager = SessionManager.create(cwd, sessions);
   const file = manager.getSessionFile()!;
   const ctx = context(manager);
@@ -273,6 +278,73 @@ test("local proof rejects stale branches, a replaced board, edits to earlier fra
   assert.throws(() => verifyResume(rewound, restoreBoard(rewound)!), /original/);
 });
 
+test("agent-session-sync can stage and unstage the original session across saves and reloads", { skip: process.platform === "win32" }, t => {
+  const { cwd, stage } = sandbox(t);
+  const manager = SessionManager.create(cwd);
+  manager.appendMessage({ role: "user", content: "test", timestamp: 1 });
+  const file = manager.getSessionFile()!;
+  const backup = join(stage, basename(dirname(file)), basename(file));
+  mkdirSync(dirname(backup), { recursive: true, mode: 0o700 });
+  linkSync(file, backup);
+  const state = board();
+  const save = writer(manager);
+  const ctx = context(manager);
+  save(state);
+  remember(ctx, state);
+  const reload = () => {
+    const opened = context(SessionManager.open(file));
+    const restored = restoreBoard(opened)!;
+    assert.deepEqual(restored, state);
+    verifyResume(opened, restored);
+  };
+  reload();
+  assert.throws(() => verifyResume(context(SessionManager.open(backup)), state), /original/);
+  unlinkSync(backup);
+  reload();
+  state.title = "before backup";
+  save(state);
+  remember(ctx, state);
+  linkSync(file, backup);
+  reload();
+  state.title = "after backup";
+  save(state);
+  remember(ctx, state);
+  reload();
+});
+
+test("only a single matching hard link in the private sync stage is allowed", { skip: process.platform === "win32" }, t => {
+  const { cwd, stage } = sandbox(t);
+  const manager = SessionManager.create(cwd);
+  manager.appendMessage({ role: "user", content: "test", timestamp: 1 });
+  const file = manager.getSessionFile()!;
+  const state = board();
+  writer(manager)(state);
+  const ctx = context(manager);
+  remember(ctx, state);
+  const backup = join(stage, basename(dirname(file)), basename(file));
+  const extra = `${file}.link`;
+  const reject = () => assert.throws(() => verifyResume(ctx, state), /original/);
+  linkSync(file, extra);
+  reject();
+  mkdirSync(dirname(backup), { recursive: true, mode: 0o700 });
+  copyFileSync(file, backup);
+  reject();
+  unlinkSync(backup);
+  symlinkSync(file, backup);
+  reject();
+  unlinkSync(backup);
+  linkSync(file, backup);
+  reject(); // three names
+  unlinkSync(extra);
+  verifyResume(ctx, state);
+  chmodSync(stage, 0o777);
+  reject();
+  chmodSync(stage, 0o700);
+  renameSync(dirname(backup), `${dirname(backup)}-moved`);
+  symlinkSync(`${dirname(backup)}-moved`, dirname(backup));
+  reject();
+});
+
 test("symlink and hardlink substitution cannot redirect a receipt or session", { skip: process.platform === "win32" }, t => {
   const { file, ctx, state, append, receiptDir } = fixture(t);
   const receipt = join(receiptDir, readdirSync(receiptDir)[0]);
@@ -287,6 +359,9 @@ test("symlink and hardlink substitution cannot redirect a receipt or session", {
   linkSync(file, `${file}.link`);
   assert.throws(() => verifyResume(ctx, state), /original/);
   unlinkSync(`${file}.link`);
+  linkSync(receipt, `${receipt}.link`);
+  assert.throws(() => verifyResume(ctx, state), /original/);
+  unlinkSync(`${receipt}.link`);
   const data = readFileSync(receipt);
   renameSync(receipt, `${receipt}-moved`);
   symlinkSync(`${receipt}-moved`, receipt);

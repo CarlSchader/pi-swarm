@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
-import { lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync, type BigIntStats } from "node:fs";
+import { homedir } from "node:os";
+import { isAbsolute, join, resolve, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { getAgentDir, type CustomEntry, type ExtensionContext, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import { journalTag, restoreBoard } from "./swarm-history.ts";
@@ -23,15 +24,46 @@ function advance(previous: Head | undefined, frame: Frame): Head {
   return { swarm: frame.data.id, entry: frame.id, digest, origin: previous?.origin };
 }
 
+// agent-session-sync stages <agent>/sessions/**/*.jsonl by hard link. Account
+// for both names, never just the link count. Staging can change between saves
+// without changing the original file's identity or granting the mirror resume.
+function hasSyncMirror(file: string, session: BigIntStats) {
+  if (session.nlink !== 2n || !process.getuid || session.uid !== BigInt(process.getuid())) return false;
+  const sessions = resolve(getAgentDir(), "sessions") + sep;
+  const original = resolve(file);
+  if (!original.startsWith(sessions) || !original.endsWith(".jsonl") || realpathSync(file) !== original) return false;
+
+  const stateHome = process.env.XDG_STATE_HOME || join(homedir(), ".local", "state");
+  if (!isAbsolute(stateHome)) return false;
+  const stage = resolve(stateHome, "agent-session-sync", "stage", "pi");
+  const root = lstatSync(stage, { bigint: true, throwIfNoEntry: false });
+  if (!root?.isDirectory() || root.uid !== session.uid || (root.mode & 0o077n) !== 0n) return false;
+
+  const path = join(stage, original.slice(sessions.length));
+  const mirror = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+  return mirror?.isFile() && mirror.nlink === 2n && mirror.dev === session.dev && mirror.ino === session.ino &&
+    realpathSync(path) === path;
+}
+
+/** Only coordinator sessions are backed up. Receipts and worker recordings must remain single-link. */
+export function coordinatorSessionStat(file: string) {
+  const session = lstatSync(file, { bigint: true, throwIfNoEntry: false });
+  if (!session) return;
+  if (!session.isFile()) throw new Error("Expected a regular Pi session file, not a symlink or directory.");
+  if (session.nlink !== 1n && !hasSyncMirror(file, session)) {
+    throw new Error("Unexpected hard link on Pi session file. Only a verified agent-session-sync mirror is allowed.");
+  }
+  return session;
+}
+
 function origin(ctx: ExtensionContext, file: string) {
   // Pi buffers setup/custom entries until the first user or assistant message.
-  const session = lstatSync(file, { bigint: true, throwIfNoEntry: false });
+  const session = coordinatorSessionStat(file);
   if (!session) return;
   const project = lstatSync(ctx.cwd, { bigint: true });
   const id = ctx.sessionManager.getSessionId();
-  if (!id || !session.isFile() || session.nlink !== 1n || !project.isDirectory()) {
-    throw new Error("Expected an original, unlinked Pi session file and project directory.");
-  }
+  if (!id) throw new Error("Missing Pi session ID.");
+  if (!project.isDirectory()) throw new Error("Expected the original project directory, not a symlink.");
   return hash([id, ctx.sessionManager.getHeader?.(),
     resolve(file), realpathSync(file), String(session.dev), String(session.ino), String(session.birthtimeNs),
     resolve(ctx.cwd), realpathSync(ctx.cwd), String(project.dev), String(project.ino)]);

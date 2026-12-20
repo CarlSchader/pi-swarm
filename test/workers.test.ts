@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
 import { SessionManager, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Value } from "typebox/value";
@@ -241,6 +241,26 @@ test("only the coordinator can fork its saved active Pi context; worker wakes ne
   assert.equal(SessionManager.open(file).getHeader()?.parentSession, source);
   assert.doesNotMatch(readFileSync(file, "utf8"), /extension data|private details|hidden command|draft to replace|abandoned branch|subsequent coordinator secret/);
   assert.equal(usage.length, 2);
+});
+
+test("coordinator forks accept the session-sync mirror, not arbitrary hard links", { skip: process.platform === "win32" }, async t => {
+  const { agent, cwd, ctx, options, signal } = setup(t);
+  const root = realpathSync(agent);
+  process.env.PI_CODING_AGENT_DIR = root;
+  process.env.XDG_STATE_HOME = join(root, "state");
+  const stage = join(process.env.XDG_STATE_HOME, "agent-session-sync", "stage", "pi");
+  mkdirSync(stage, { recursive: true, mode: 0o700 });
+  const sm = SessionManager.create(cwd, join(root, "sessions"));
+  sm.appendMessage({ role: "user", content: "synced context", timestamp: 1 });
+  const file = sm.getSessionFile()!;
+  linkSync(file, join(stage, basename(file)));
+  const live = new Workers({ ...ctx, sessionManager: sm }, options);
+  t.after(() => live.dispose());
+  const child = { ...worker, forkFrom: "coordinator" };
+  const info = JSON.parse((await live.run(child, "inspect", signal, board))!);
+  assert.match(info.requests.join("\n"), /synced context/);
+  linkSync(file, `${file}.link`);
+  await assert.rejects(live.run({ ...child, name: "extra" }, "inspect", signal, board), /Unexpected hard link/);
 });
 
 test("isolated coordinator forks exclude follow-ups arriving during workspace setup", async t => {
