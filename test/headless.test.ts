@@ -86,6 +86,15 @@ async function run(t: TestContext, mode: "print" | "json", task: string, lead: R
 }
 
 for (const mode of ["print", "json"] as const) {
+  test(`${mode} returns the final report after post_message completion`, async t => {
+    const result = await run(t, mode, "check", [["post_message", { text: "[done] No changes" }], "Final report"]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(result.requests.length, 2);
+    assert.ok(!result.requests[1].tools.includes("write"));
+    if (mode === "print") assert.equal(result.stdout.trim(), "Final report");
+    else assert.match(result.stdout, /\[done\] No changes[\s\S]*Final report/);
+  });
+
   test(`${mode} waits through a parked coordinator, a denied worker prompt, finish and queued work`, async t => {
     const result = await run(t, mode, "check", [add, park, ["swarm", { action: "finish", summary: "Access denied" }],
       "Draft report", "Final report"], [["read", { path: "models.json" }], "Permission unavailable"]);
@@ -116,7 +125,7 @@ test("Pi blocks writes alongside finish and while reporting; settlement releases
   const [initial, report, retry, unrelated] = result.requests;
   assert.ok(initial.tools.includes("swarm"));
   for (const step of [report, retry]) {
-    assert.ok(!step.tools.some(n => ["swarm", "post_board", "read_board", "swarm_wait", "write", "bash", "edit"].includes(n)));
+    assert.ok(!step.tools.some(n => ["swarm", "post_message", "post_board", "read_board", "swarm_wait", "write", "bash", "edit"].includes(n)));
     assert.match(step.history, /Report results only/);
   }
   assert.ok(unrelated.tools.includes("write") && !unrelated.tools.includes("swarm"));
@@ -127,7 +136,9 @@ test("headless help and board make no model requests", async t => {
   assert.match(help.stdout, /quota heavy/i);
   const board = await run(t, "json", "board", []);
   assert.match(board.stdout, /No swarm on this branch/);
-  assert.equal(help.requests.length + board.requests.length, 0);
+  const remote = await run(t, "print", "join remote-id", []);
+  assert.match(remote.stdout, /not supported.*local/i);
+  assert.equal(help.requests.length + board.requests.length + remote.requests.length, 0);
 });
 
 test("resumed print info commands never replay the previous assistant answer", async t => {

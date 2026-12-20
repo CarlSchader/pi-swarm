@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import test from "node:test";
-import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext, ExtensionToolContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { SessionManager, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, type ExtensionToolContext, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import extension from "../src/index.ts";
 import { journal, restoreBoard } from "../src/swarm-history.ts";
 import { Swarm } from "../src/engine.ts";
@@ -129,7 +129,7 @@ test("member processes do not register coordinator controls", () => {
   }
 });
 
-test("only /swarm <task> opts in; the existing /agents command stays intact", async () => {
+test("only an explicit task or verified resume opts in; the existing /agents command stays intact", async () => {
   const x = harness("tui", ["agents"]);
   await x.event("session_start");
   assert.equal(x.commands.has("agents"), false);
@@ -140,6 +140,11 @@ test("only /swarm <task> opts in; the existing /agents command stays intact", as
   assert.match(x.notices[0], /\/swarm <task>/);
   await x.command("board");
   await x.command("agents");
+  await x.command("resume");
+  assert.match(x.notices.at(-1)!, /No saved swarm/);
+  await x.command("join remote-id");
+  assert.match(x.notices.at(-1)!, /not supported.*local/i);
+  assert.equal(x.shortcuts.has("ctrl+k"), false);
   assert.equal(await x.input("please swarm"), undefined);
   for (const [name, tool] of x.tools) {
     assert.equal(tool.defaultActive, false);
@@ -195,6 +200,10 @@ test("activation binds the current chat, model scope, coordinator prompt and liv
   await x.event("session_start");
   await x.command("  check the parser  ");
   await x.command("no duplicate");
+  await x.command("resume");
+  assert.match(x.notices.at(-1)!, /Already connected/);
+  await x.command("join remote-id");
+  assert.match(x.notices.at(-1)!, /not supported.*local/i);
   assert.equal(x.pools.length, 1);
   assert.deepEqual(x.pools[0].tools, ["read", "edit"]);
   assert.deepEqual(x.messages, [[{ customType: "pi-swarm.task", content: "/swarm check the parser", display: true,
@@ -390,7 +399,6 @@ test("finish preserves unrelated tool changes and an immutable, linearly journal
   await x.manage("title", { title: "Rebuild parser" });
   await x.add("fix", { count: 2 });
   await setImmediate();
-  await assert.rejects(x.manage("finish", { summary: "not yet" }), /verifier/);
   await x.manage("kill", { target: "fix" });
   assert.deepEqual(x.removed.sort(), ["fix-1", "fix-2"]);
   await x.add("replacement", { forkFrom: "fix-1" });
@@ -402,13 +410,11 @@ test("finish preserves unrelated tool changes and an immutable, linearly journal
   await x.manage("finish", { summary: "All checked" });
   assert.ok(await x.event("tool_call", { toolName: "write" }));
   assert.ok(await x.event("tool_call", { toolName: "swarm" }));
-  await assert.rejects(x.add("after-finish"), /No active/);
+  await assert.rejects(x.add("after-finish"), /Report results only/);
   await x.event("agent_settled", { aborted: false });
-  assert.deepEqual(x.h.loadout, ["read", "Agent", "misc", "later"]);
-  assert.equal(x.h.disposed, 1);
-  assert.equal(await x.event("tool_call", { toolName: "edit" }), undefined);
-  assert.equal(await x.event("cache_warming_decision"), undefined);
-  await assert.rejects(x.add("late"), /No active/);
+  assert.equal(x.h.disposed, 0);
+  assert.ok(await x.event("tool_call", { toolName: "edit" }));
+  assert.deepEqual(await x.event("cache_warming_decision"), { action: "stop" });
   assert.equal(x.branch.flatMap(entry => entry.data.posts).length, x.state().posts.length);
   assert.equal(x.branch[0].data.done, false);
   const history = restoreBoard(x.ctx)!;
@@ -416,7 +422,202 @@ test("finish preserves unrelated tool changes and an immutable, linearly journal
   assert.equal(history.title, "Rebuild parser");
   assert.deepEqual(history.posts, x.state().posts);
   assert.deepEqual(history.cursors, x.state().cursors);
-  assert.match(history.posts.at(-1)!.text, /All checked/);
+  assert.match(history.posts.at(-1)!.text, /^\[done\] All checked/);
+  await x.command("stop");
+  assert.deepEqual(x.h.loadout, ["read", "Agent", "misc", "later"]);
+  assert.equal(x.h.disposed, 1);
+  assert.equal(await x.event("tool_call", { toolName: "edit" }), undefined);
+  assert.equal(await x.event("cache_warming_decision"), undefined);
+  assert.equal(restoreBoard(x.ctx)!.stopped, true);
+  for (const name of x.tools.keys()) await assert.rejects(x.call(name), /No active/);
+});
+
+test("parked TUI accepts private input and fresh work on the original coordinator until hard stop", async t => {
+  const x = harness();
+  t.after(async () => { await x.event("session_shutdown"); });
+  await x.command("original");
+  const state = x.state();
+  const view = x.views[0];
+  await x.add("author");
+  await setImmediate();
+  // A verifier is guidance, not a condition of completion.
+  await x.manage("finish", { summary: "Checked" });
+  await x.event("agent_start"); // continuation for the report is not a fresh user message
+  assert.ok(state.done);
+  await x.event("agent_settled", { aborted: false });
+  assert.equal(view.connected?.(), true);
+  assert.deepEqual(view.transcript("author"), ["author transcript"]);
+  assert.deepEqual(await x.input("@Author private-marker-one"), { action: "handled" });
+  view.direct("author", "private-marker-two");
+  await setImmediate();
+  assert.match(x.runs[1][1], /private-marker-one/);
+  assert.match(x.runs[2][1], /private-marker-two/);
+  assert.equal(x.wakes.length, 0);
+  assert.doesNotMatch(JSON.stringify([x.branch, x.notices, x.messages]), /private-marker/);
+
+  await x.event("before_agent_start", { messageType: "user", prompt: "more", systemPromptOptions: { sections: {} } });
+  assert.equal(state.done, false);
+  await x.call("post_message", { text: "[done] More checked" });
+  assert.equal(state.done, true);
+  await x.event("message_end", { message: { role: "user", content: "steering" } });
+  assert.equal(state.done, false);
+  await assert.rejects(x.call("swarm_wait"), /Reply visibly/);
+  await x.call("post_board", { text: "[done] Steered" });
+  await x.event("agent_settled", { aborted: false });
+  await x.command("one more");
+  assert.equal(state.done, false);
+  assert.equal(x.messages.at(-1)![0].content, "/swarm one more");
+  assert.deepEqual(x.messages.at(-1)![0].details, { id: state.id });
+  assert.equal(x.state(), state);
+  assert.equal(x.pools.length, 1);
+  await x.call("post_message", { text: "[done] Final" });
+  await x.command("stop");
+  assert.equal(view.connected?.(), false);
+  assert.equal(state.stopped, true);
+  assert.deepEqual(await x.input("@author private-marker-three"), { action: "handled" });
+  assert.match(x.notices.at(-1)!, /not sent.*stopped/i);
+  await x.command("resume");
+  assert.match(x.notices.at(-1)!, /stopped/i);
+  assert.equal(x.pools.length, 1);
+});
+
+test("finish does not lose a pending report, a queued task or a later worker wake", async t => {
+  const x = harness();
+  t.after(async () => { await x.event("session_shutdown"); });
+  let finish!: (text: string) => void;
+  x.h.run = () => new Promise(resolve => { finish = resolve; });
+  await x.command("start");
+  await x.event("agent_start");
+  await x.add("author");
+  await setImmediate();
+  const [, , signal, tools] = x.runs[0];
+  tools.post("@coordinator pending");
+  await setImmediate();
+  await x.command("queued follow-up");
+  await x.manage("finish", { summary: "early finish" });
+  assert.ok(x.state().done && !signal.aborted);
+  const boundary = { entries: [], outcome: "completed" };
+  const result = await x.event("turn_end", boundary);
+  assert.match(JSON.stringify(result), /pending.*queued follow-up/);
+  assert.equal(x.state().done, false);
+  assert.equal(await x.event("agent_before_settle", boundary), undefined);
+  await x.call("post_message", { text: "[done] final" });
+  await x.event("agent_settled", { aborted: false });
+  assert.ok(!signal.aborted && x.state().done);
+  assert.equal(x.wakes.length, 0);
+  tools.post("@coordinator late result");
+  finish("finished");
+  await setImmediate();
+  assert.equal(x.state().done, false);
+  assert.equal(x.wakes.length, 1);
+  assert.match(String(x.wakes[0][0].content), /late result/);
+  await x.command("not delivered");
+  await x.command("cancel");
+  await x.event("agent_settled", { aborted: true });
+  assert.equal(x.messages.length, 1);
+  assert.equal(x.wakes.length, 1);
+});
+
+test("worker management binds identity, validates scoped models and removes only owned targets", async t => {
+  const x = harness();
+  t.after(async () => { await x.event("session_shutdown"); });
+  await x.command("research");
+  await x.manage("channel", { op: "create", channel: "docs", topic: "docs only" });
+  await x.add("author", { readOnly: true, channels: ["docs"], model: "other/family/second" });
+  await x.add("peer");
+  await setImmediate();
+  const manage = x.runs[0][3].manage!;
+  for (const action of ["title", "finish"] as const) {
+    await assert.rejects(manage({ action, title: "not allowed", summary: "not allowed" }), /coordinator/i);
+  }
+  for (const target of ["coordinator", "peer"]) {
+    await assert.rejects(manage({ action: "model", name: target, model: "local/primary" }));
+    await assert.rejects(manage({ action: "kill", target }));
+    await assert.rejects(manage({ action: "add", name: "bad", brief: "bad", fork: target }));
+  }
+  await assert.rejects(manage({ action: "add", name: "bad", brief: "bad", forkFrom: "/tmp/session" }));
+  await assert.rejects(x.manage("model", { name: "@coordinator", model: "other/family/second" }), /\/model/);
+  await assert.rejects(x.manage("model", { model: "other/family/second" }), /\/model/);
+  await assert.rejects(x.manage("kill", { target: "author", all: true }), /single target/);
+  for (const model of ["local/excluded", "local/unavailable"]) {
+    await assert.rejects(manage({ action: "model", model }), /scope/i);
+    await assert.rejects(manage({ action: "add", name: "bad", brief: "bad", model }), /scope/i);
+    assert.doesNotMatch(await manage({ action: "models" }), /excluded|unavailable/);
+  }
+  assert.deepEqual(x.removed, []);
+  await manage({ action: "add", name: "help", n: 2, brief: "index docs", readOnly: false, workspace: "branch" });
+  await setImmediate();
+  const helpers = x.state().members.filter(m => m.owner === "author");
+  assert.deepEqual(helpers.map(m => m.name), ["help-1", "help-2"]);
+  assert.ok(helpers.every(m => m.readOnly && m.model === "other/family/second" && m.workspace === "branch"));
+  await manage({ action: "model", model: "local/primary" }); // omitted target means self for workers
+  assert.equal(x.runs[0][0].model, "local/primary");
+  await x.manage("model", { name: "help-1" }); // omitted model means current Pi selection
+  assert.equal(helpers[0].model, "local/primary");
+  await manage({ action: "model", target: "help-2", model: "local/primary" });
+  assert.equal(helpers[1].model, "local/primary");
+  await manage({ action: "kill", name: "help-1" });
+  await manage({ action: "kill", target: "all" });
+  assert.deepEqual(x.removed, ["help-1", "help-2"]);
+  await x.add("replacement", { fork: "help-1" });
+  assert.equal(x.state().members.at(-1)!.forkFrom, "help-1");
+  await x.command("stop");
+  await assert.rejects(manage({ action: "add", name: "late", brief: "late" }));
+});
+
+test("coordinator forwards board selectors, channels and wait options", async t => {
+  const x = harness();
+  t.after(async () => { await x.event("session_shutdown"); });
+  await x.command("research");
+  await x.manage("channel", { op: "create", channel: "docs" });
+  await x.call("post_message", { channel: "docs", text: "first note" });
+  await x.call("post_board", { text: "second note" });
+  const read = async (args: object) => JSON.stringify((await x.call("read_board", args)).content);
+  assert.doesNotMatch(await read({ channel: "docs", since: 0 }), /second note/);
+  assert.match(await read({ seqs: [2], status: true }), /@coordinator/);
+  assert.doesNotMatch(await read({ seqs: [2], since: 0 }), /first note/);
+  assert.match(await read({ after: 0, limit: 1 }), /first note/);
+  await x.event("message_end", { message: { role: "assistant", content: [{ type: "text", text: "Checking" }] } });
+  assert.ok((await x.call("swarm_wait", { since: 2, mentions_only: false })).terminate);
+  assert.deepEqual(x.state().members.find(m => m.name === "coordinator")?.wait, { since: 2, mentions_only: false });
+});
+
+test("stop on a verified passive board revokes resume without touching ordinary Pi", async t => {
+  const cwd = mkdtempSync(join(tmpdir(), "pi-swarm-passive-"));
+  const original = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = join(cwd, "agent");
+  t.after(() => {
+    if (original === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = original;
+    rmSync(cwd, { recursive: true, force: true });
+  });
+  const x = harness("tui", [], cwd);
+  const manager = SessionManager.create(cwd, join(cwd, "sessions"));
+  manager.appendMessage({ role: "user", content: "hello", timestamp: Date.now() });
+  Object.assign(x.ctx, { sessionManager: manager, isProjectTrusted: () => true });
+  x.pi.appendEntry = (type, data) => manager.appendCustomEntry(type, data);
+  await x.command("original");
+  await x.add("author");
+  await setImmediate();
+  await x.manage("finish", { summary: "verified" });
+  await x.event("agent_settled", { aborted: false });
+  await x.event("session_shutdown");
+  await x.event("session_start", { reason: "reload" });
+  const posts = structuredClone(x.state().posts);
+  x.h.idle = false; // unrelated non-swarm work
+  await x.command("stop");
+  assert.equal(x.h.aborted, false);
+  assert.equal(x.pools.length, 1);
+  assert.equal(x.h.disposed, 1);
+  assert.equal(x.messages.length, 1);
+  assert.ok(!x.h.loadout.includes("swarm"));
+  assert.equal(restoreBoard(x.ctx)!.stopped, true, x.notices.join("\n"));
+  await x.event("session_tree");
+  x.h.idle = true;
+  await x.command("resume");
+  assert.match(x.notices.at(-1)!, /stopped/i);
+  assert.deepEqual(x.state().posts, posts);
+  assert.equal(x.pools.length, 1);
 });
 
 test("stop, abort, tree and shutdown abort outstanding work and invalidate old callbacks", async () => {
@@ -516,14 +717,23 @@ test("branch restore is passive, ignores corrupt frames, and never executes impo
   assert.equal(x.messages.length, 2);
   assert.equal(x.pools.length, 2);
   assert.equal(x.h.disposed, 2);
-  assert.equal(await x.input("@first go"), undefined);
+  assert.equal(x.views.at(-1)!.connected?.(), false);
+  assert.deepEqual(await x.input("@first private-marker"), { action: "handled" });
+  assert.match(x.notices.at(-1)!, /not sent.*\/swarm resume/i);
   await assert.rejects(x.add("intruder"), /No active/);
   const y = harness();
-  y.h.loadout.push("swarm", "post_board"); // Pi restores the saved system patch first.
+  y.h.loadout.push("swarm", "post_board", "post_message"); // Pi restores the saved system patch first.
   y.branch.push(...path);
   await y.event("session_start", { reason: "reload" });
   assert.equal(y.state().goal, "original");
-  assert.ok(!y.h.loadout.includes("swarm"));
+  for (const name of y.tools.keys()) assert.ok(!y.h.loadout.includes(name));
+  await y.command("resume");
+  assert.match(y.notices.at(-1)!, /trusted|verify/i);
+  const count = y.branch.length;
+  await y.command("stop");
+  assert.equal(y.branch.length, count, "do not authorize a copied journal by stopping it");
+  assert.deepEqual(await y.input("@FIRST private-marker", "rpc"), { action: "handled" });
+  assert.doesNotMatch(JSON.stringify([x.branch, x.notices, y.notices]), /private-marker/);
   const id = y.branch[0].data.id;
   y.branch[0].data.id = "../../outside";
   assert.equal(restoreBoard(y.ctx), undefined);
@@ -532,6 +742,8 @@ test("branch restore is passive, ignores corrupt frames, and never executes impo
   await y.event("session_tree");
   await y.command("board");
   assert.match(y.notices.at(-1)!, /No swarm/);
+  await y.command("resume");
+  assert.match(y.notices.at(-1)!, /No saved swarm/);
   assert.equal(y.messages.length + y.wakes.length + y.pools.length, 0);
 });
 
