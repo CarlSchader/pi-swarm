@@ -32,8 +32,10 @@ export interface State {
   done: boolean;
   members: Member[];
   posts: Post[];
-  /** Last board post seen by each member, never including private input. */
+  /** End of the contiguous board history seen by each member. */
   cursors?: Record<string, number>;
+  /** Public post IDs awaiting delivery by member, in order (in-flight batch first). */
+  pendingPosts?: Record<string, number[]>;
 }
 
 export interface Add {

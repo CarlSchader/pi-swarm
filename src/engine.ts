@@ -48,30 +48,51 @@ function short(text: string, length: number): string {
   return text.replace(/[\s\p{Cc}]+/gu, " ").trim().slice(0, length);
 }
 
-function mentions(text: string): Set<string> {
-  const names = new Set<string>();
+function prose(text: string): string {
+  const lines: string[] = [];
   let fence = "";
-  for (const line of text.split("\n")) {
-    const marker = line.match(/^ {0,3}(`{3,}|~{3,})/)?.[1];
+  let fenceDepth = 0;
+  for (const raw of text.split(/\r?\n/)) {
+    const prefix = raw.match(/^(?: {0,3}>[ \t]?)+/)?.[0] ?? "";
+    const depth = prefix.split(">").length - 1;
+    const line = raw.slice(prefix.length);
+    const marker = line.match(/^ {0,3}(?:(?:[-+*]|\d+[.)]) +)?(`{3,}|~{3,})(.*)$/);
+    if (depth < fenceDepth) fence = ""; // End of the enclosing blockquote.
     if (fence) {
-      if (marker?.startsWith(fence) && line.trim() === marker) fence = "";
+      if (depth === fenceDepth && marker?.[1].startsWith(fence) && line.trim() === marker[1]) fence = "";
       continue;
     }
-    if (marker) fence = marker;
-    if (marker || /^(?: {4}|\t)/.test(line)) continue;
-    const prose = line.replace(/(`+).*?\1/g, " ");
-    // Exclude emails, escaped @s, paths and scoped packages; don't match a prefix of a longer name.
-    for (const match of prose.matchAll(/(?<![\p{L}\p{N}_.+/@\\-])@([a-zA-Z][\w-]*)(?![\p{L}\p{N}_/-]|\.\w)/gu)) {
-      const name = match[1];
-      if (name === "name" || name === "mention") throw new Error(`Quote the placeholder @${name} in backticks or use a real member.`);
-      names.add(name);
+    // A backtick fence's info string cannot contain backticks. A same-line
+    // triple-backtick span is inline code, not the start of a new block.
+    if (marker && (marker[1][0] === "~" || !marker[2].includes("`"))) {
+      fence = marker[1];
+      fenceDepth = depth;
+    } else if (!/^(?: {4}|\t)/.test(line)) {
+      lines.push(line);
     }
+  }
+  // Inline code may cross lines; only an equally long run of backticks closes it.
+  return lines.join("\n").replace(/(?<!`)(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)/g, " ");
+}
+
+function mentions(text: string): Set<string> {
+  const names = new Set<string>();
+  // Exclude emails, escaped @s, paths and scoped packages; don't match a prefix of a longer name.
+  for (const match of prose(text).matchAll(/(?<![\p{L}\p{N}_.+/@\\-])@([a-zA-Z][\w-]*)(?![\p{L}\p{N}_/-]|\.\w)/gu)) {
+    const name = match[1];
+    if (name === "name" || name === "mention") throw new Error(`Quote the placeholder @${name} in backticks or use a real member.`);
+    names.add(name);
   }
   return names;
 }
 
 // Strings are private user messages. They never enter State or share a prompt with public posts.
 type Input = Post | string;
+interface Inbox {
+  queue: Input[];
+  /** Prefix retained for retry until the current turn succeeds. */
+  inFlight: number;
+}
 
 function page(entries: Input[], start: number, limit: number): { text: string; count: number } {
   let text = BOARD_HEADER;
@@ -93,7 +114,7 @@ export class Swarm {
   private readonly hooks: Hooks;
   private readonly lead: Member;
   private readonly cursors: Record<string, number>;
-  private readonly inbox = new Map<Member, Input[]>();
+  private readonly inbox = new Map<Member, Inbox>();
   private readonly active = new Map<Member, AbortController>();
   private disposed = false;
   private armed = false;
@@ -103,7 +124,7 @@ export class Swarm {
     goal = required(goal, "Swarm goal");
     checkModel(model);
     return {
-      id: randomUUID(), title: short(goal, 72), goal, done: false, posts: [], cursors: {},
+      id: randomUUID(), title: short(goal, 72), goal, done: false, posts: [], cursors: {}, pendingPosts: {},
       members: [
         { name: "coordinator", role: "coordinator", state: "waiting", model, brief: goal },
         { name: "monitor", role: "monitor", state: "waiting", model: "local/monitor", brief: "Flag a stalled swarm." },
@@ -141,8 +162,9 @@ export class Swarm {
       if (!Object.hasOwn(this.cursors, m.name)) this.cursors[m.name] = 0;
       const cursor = this.cursors[m.name];
       if (!Number.isSafeInteger(cursor) || cursor < 0 || cursor > state.posts.length) throw new Error("Invalid board cursor.");
-      this.inbox.set(m, []);
+      this.inbox.set(m, { queue: [], inFlight: 0 });
     }
+    const pending = state.pendingPosts;
     for (const [i, post] of state.posts.entries()) {
       if (post.id !== i + 1 || !Number.isFinite(new Date(post.time).getTime()) || !Array.isArray(post.to) ||
           post.to.length > MAX_WORKERS + 1 || post.from !== this.member(post.from).name) {
@@ -151,11 +173,40 @@ export class Swarm {
       message(post.text);
       for (const name of new Set(post.to)) {
         const recipient = this.member(name);
-        if ((recipient === this.lead || recipient.state === "paused") && post.id > this.cursors[name]) {
-          this.inbox.get(recipient)!.push(post);
+        // Only legacy snapshots lack a record of exact pending deliveries.
+        if (pending === undefined && (recipient === this.lead || recipient.state === "paused") && post.id > this.cursors[name]) {
+          this.inbox.get(recipient)!.queue.push(post);
         }
       }
     }
+    if (pending === undefined) {
+      this.snapshotPending();
+      return;
+    }
+    if (!pending || typeof pending !== "object" || Array.isArray(pending)) throw new Error("Invalid pending posts.");
+    for (const [name, ids] of Object.entries(pending)) {
+      const m = this.member(name);
+      if (name !== m.name || !Array.isArray(ids) || m.role === "monitor" || m.state === "killed") {
+        throw new Error("Invalid pending recipient.");
+      }
+      let previous = 0;
+      for (const id of ids) {
+        if (!Number.isSafeInteger(id) || id <= previous || !state.posts[id - 1]?.to.includes(name)) {
+          throw new Error(`Invalid pending post for @${name}.`);
+        }
+        this.inbox.get(m)!.queue.push(state.posts[id - 1]);
+        previous = id;
+      }
+    }
+  }
+
+  private snapshotPending(): void {
+    const pending: Record<string, number[]> = {};
+    for (const [m, { queue }] of this.inbox) {
+      const ids = queue.flatMap(item => typeof item === "string" ? [] : [item.id]);
+      if (ids.length) pending[m.name] = ids;
+    }
+    this.state.pendingPosts = pending;
   }
 
   private member(name: string): Member {
@@ -221,7 +272,7 @@ export class Swarm {
 
     roster.push(...batch);
     for (const [i, m] of batch.entries()) {
-      this.inbox.set(m, []);
+      this.inbox.set(m, { queue: [], inFlight: 0 });
       this.cursors[m.name] = 0;
       // Other mentions in a public brief are context, never extra assignments.
       this.publish(this.lead.name, posts[i], [m]);
@@ -239,7 +290,10 @@ export class Swarm {
     for (const m of members) {
       if (m.model === model) continue;
       m.model = model;
-      if (m.state === "paused") this.schedule(m, true);
+      if (m.state === "paused") {
+        this.armed = true;
+        this.schedule(m, true);
+      }
     }
     this.changed();
     return `Set @${members.map(m => m.name).join(", @")} to ${model}.`;
@@ -268,7 +322,7 @@ export class Swarm {
     this.live();
     const m = this.member(name);
     if (!worker(m) || m.state === "killed") throw new Error("Direct messages require one live worker or verifier.");
-    const queue = this.inbox.get(m)!;
+    const { queue } = this.inbox.get(m)!;
     // A private correction must be able to unblock a failed turn before we replay it.
     if (m.state === "paused") queue.unshift(message(text));
     else queue.push(message(text));
@@ -310,17 +364,17 @@ export class Swarm {
     const { text, count } = page(posts, after, Math.min(limit, 50));
     const last = after + count;
     if (!this.disposed && !this.state.done && m.state !== "killed") {
-      // Reading a later page must not acknowledge skipped mentions. Only remove
-      // posts actually returned, so a worker that already saw one needn't wake again.
-      const queue = this.inbox.get(m)!;
-      for (let i = queue.length - 1; i >= 0; i--) {
+      // An explicit page can consume queued mentions even out of order. It cannot
+      // acknowledge an in-flight assignment: that turn might still fail.
+      const { queue, inFlight } = this.inbox.get(m)!;
+      const before = queue.length;
+      for (let i = queue.length - 1; i >= inFlight; i--) {
         const item = queue[i];
         if (typeof item !== "string" && item.id > after && item.id <= last) queue.splice(i, 1);
       }
-      if (after <= this.cursors[m.name] && last > this.cursors[m.name]) {
-        this.cursors[m.name] = last;
-        this.changed();
-      }
+      const advances = after <= this.cursors[m.name] && last > this.cursors[m.name];
+      if (advances) this.cursors[m.name] = last;
+      if (advances || queue.length !== before) this.changed();
     }
     return last < posts.length ? `${text}More posts available: read_board(after: ${last}).` : text;
   }
@@ -329,7 +383,7 @@ export class Swarm {
     const post = { id: this.state.posts.length + 1, time: Date.now(), from, text, to: recipients.map(m => m.name) };
     this.state.posts.push(post);
     for (const m of recipients) {
-      this.inbox.get(m)!.push(post);
+      this.inbox.get(m)!.queue.push(post);
       this.schedule(m);
     }
     if (recipients.some(worker)) this.armed = true;
@@ -349,7 +403,8 @@ export class Swarm {
 
   private async drain(m: Member, signal: AbortSignal, resume: boolean): Promise<void> {
     if (signal.aborted) return;
-    const queue = this.inbox.get(m)!;
+    const inbox = this.inbox.get(m)!;
+    const { queue } = inbox;
     while (queue.length || resume) {
       const first = queue[0];
       const direct = typeof first === "string";
@@ -364,7 +419,7 @@ export class Swarm {
         count = batch.count;
       }
       resume = false;
-      const delivery = queue.splice(0, count);
+      inbox.inFlight = count;
       const start = this.state.posts.length;
       try {
         if (m === this.lead) {
@@ -382,13 +437,16 @@ export class Swarm {
           }
         }
         if (signal.aborted) return;
-        const last = delivery.at(-1);
-        if (last && typeof last !== "string") this.cursors[m.name] = Math.max(last.id, this.cursors[m.name]);
+        // Mention batches can be sparse. Never page past unseen intervening posts.
+        for (const item of queue.splice(0, count)) {
+          if (typeof item !== "string" && item.id === this.cursors[m.name] + 1) this.cursors[m.name] = item.id;
+        }
+        inbox.inFlight = 0;
         if (queue.length) this.changed();
         if (signal.aborted) return;
       } catch (error) {
         if (signal.aborted) return;
-        queue.unshift(...delivery);
+        inbox.inFlight = 0;
         const detail = direct ? "Private turn failed." : short(error instanceof Error ? error.message : String(error), 300);
         if (m === this.lead) {
           this.notify(`Could not wake the coordinator: ${detail}`);
@@ -432,13 +490,14 @@ export class Swarm {
     if (this.armed && !done && !this.active.size && !members.some(m => m.state === "working") &&
         members.some(m => worker(m) && m.state === "waiting")) {
       this.timer = setTimeout(() => {
-        // Only new assignments or mentions of workers re-arm the detector.
+        // Only worker assignments, mentions and explicit model resumes re-arm the detector.
         this.armed = false;
         this.publish("monitor", "@coordinator Everyone is quiet. Check blockers, assign the next step or finish.", [this.lead]);
         this.changed();
       }, STALL_MS);
       this.timer.unref();
     }
+    this.snapshotPending();
     try {
       this.hooks.changed(this.state);
     } catch (error) {

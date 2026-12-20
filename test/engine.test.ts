@@ -118,6 +118,33 @@ test("mentions ignore code, emails, paths and self; expand groups and broadcasts
   assert.match(lead.status(), /@api.*review/);
 });
 
+test("nested fences and multiline code spans route only mentions in prose", async t => {
+  const { swarm, state, turns, wakes } = harness(t);
+  swarm.add({ name: "writer", brief: "write" });
+  swarm.add({ name: "qa", count: 2, brief: "review" });
+  await settle();
+  for (const turn of turns) turn.finish();
+  await settle();
+  const writer = swarm.board("writer");
+  const cases: [string, string[]][] = [
+    ["> ```sh\n> echo @all\n> ```", []],
+    ["> > ````md\n> > ```sh\n> > @all\n> > ```\n> > @qa\n> > ````\n@qa-1", ["qa-1"]],
+    ["> ~~~\n> @all\n@qa-2 outside the quote", ["qa-2"]],
+    ["Try `echo\n@all` and ``echo `@qa-2`\n@coordinator``; @qa-1 check", ["qa-1"]],
+    ["```echo @all```\n@qa-2 please review", ["qa-2"]],
+  ];
+  for (const [text, expected] of cases) {
+    const before = turns.length;
+    writer.post(text);
+    assert.deepEqual(state.posts.at(-1)?.to, expected, text);
+    await settle();
+    assert.deepEqual(turns.slice(before).map(c => c.name), expected, text);
+    assert.equal(wakes.length, 0);
+    for (const turn of turns.slice(before)) turn.finish();
+    await settle();
+  }
+});
+
 test("paged reads respect the byte cap, retain skipped mentions and suppress already-read wakes", async t => {
   const { swarm, lead, turns } = harness(t);
   swarm.add({ name: "worker", brief: "work" });
@@ -149,6 +176,27 @@ test("paged reads respect the byte cap, retain skipped mentions and suppress alr
   assert.match(lead.read(), /first/);
   assert.match(lead.read(), /second.*third/s);
   assert.match(lead.read(), /No posts/);
+});
+
+test("a sparse automatic wake cannot advance board reads past unseen posts", async t => {
+  const { swarm, lead, turns, state } = harness(t);
+  swarm.add({ name: "qa", brief: "Start" });
+  await settle();
+  const { tools } = turns[0];
+  lead.post("first context");
+  lead.post("unaddressed context");
+  assert.match(tools.read(0, 2), /first context/);
+  turns[0].finish();
+  await settle();
+  lead.post("@qa next assignment");
+  await settle();
+  assert.match(turns[1].prompt, /#4 .*next assignment/);
+  turns[1].finish();
+  await settle();
+  assert.deepEqual(state.pendingPosts, {});
+  assert.equal(state.cursors?.qa, 2);
+  assert.match(tools.read(), /^#3 .*unaddressed context/m);
+  assert.match(tools.read(), /No posts after #4/);
 });
 
 test("large bursts are delivered in order as complete, bounded wakeups to each recipient", async t => {
@@ -324,6 +372,34 @@ test("monitor waits for all activity to end and cannot cycle on its own wakeups"
   assert.equal(wakes.length, 2);
 });
 
+test("restoring a paused worker is inert; an explicit model resume arms one stall warning", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const first = harness(t);
+  first.swarm.add({ name: "qa", brief: "review" });
+  await settle();
+  first.turns[0].fail(new Error("quota"));
+  await settle();
+  const { swarm, state, turns, wakes } = harness(t, structuredClone(first.state));
+  first.swarm.dispose();
+  t.mock.timers.tick(90_000);
+  await settle();
+  assert.deepEqual([turns, wakes], [[], []]);
+  swarm.model("qa", "host/new");
+  await settle();
+  turns[0].finish();
+  await settle();
+  t.mock.timers.tick(30_000);
+  await settle();
+  assert.equal(state.posts.at(-1)?.from, "monitor");
+  assert.equal(wakes.length, 1);
+  swarm.coordinator(true);
+  swarm.coordinator(false);
+  t.mock.timers.tick(90_000);
+  await settle();
+  assert.equal(wakes.length, 1);
+  assert.equal(turns.length, 1);
+});
+
 for (const action of ["finish", "dispose"] as const) {
   test(`${action} cancels in-flight and queued work, including coordinator and monitor callbacks`, async t => {
     t.mock.timers.enable({ apis: ["setTimeout"] });
@@ -401,6 +477,71 @@ test("restoration is inert; interrupted work resumes with public mail and IDs, n
   assert.equal(state.posts.at(-1)?.id, 4);
   assert.throws(() => harness(t, { ...saved, id: "../outside" }), /ID/);
   assert.throws(() => harness(t, { ...saved, posts: [{ ...saved.posts[0], id: 2 }] }), /post|cursor/);
+});
+
+test("out-of-order reads remove queued mail from the journal, not just the live queue", async t => {
+  const live = harness(t);
+  live.swarm.add({ name: "qa", brief: "review" });
+  await settle();
+  live.lead.post("@qa already seen");
+  assert.deepEqual(live.state.pendingPosts, { qa: [1, 2] });
+  assert.match(live.turns[0].tools.read(1, 1), /already seen/);
+  assert.deepEqual(live.snapshots.at(-1)?.pendingPosts, { qa: [1] });
+  live.turns[0].finish();
+  await settle();
+  live.lead.post("@qa retry this");
+  await settle();
+  live.turns[1].fail(new Error("quota"));
+  await settle();
+  const saved = live.snapshots.at(-1)!;
+  assert.deepEqual(saved.pendingPosts, { qa: [3] });
+  const restored = harness(t, structuredClone(saved));
+  live.swarm.model("qa", "host/other");
+  restored.swarm.model("qa", "host/other");
+  await settle();
+  assert.equal(restored.turns[0].prompt, live.turns[2].prompt);
+  assert.match(restored.turns[0].prompt, /retry this/);
+  assert.doesNotMatch(restored.turns[0].prompt, /already seen|brief/);
+});
+
+test("reading an in-flight assignment cannot erase it on interruption or quota failure", async t => {
+  const live = harness(t);
+  live.swarm.add({ name: "qa", brief: "first assignment" });
+  await settle();
+  live.swarm.direct("qa", "private follow-up");
+  assert.match(live.turns[0].tools.read(), /first assignment/);
+  const interrupted = live.snapshots.at(-1)!;
+  live.turns[0].fail(new Error("quota"));
+  await settle();
+  const paused = live.snapshots.at(-1)!;
+  live.swarm.model("qa", "host/next");
+  await settle();
+  for (const saved of [interrupted, paused]) {
+    assert.equal(saved.cursors?.qa, 1);
+    assert.deepEqual(saved.pendingPosts, { qa: [1] });
+    assert.doesNotMatch(JSON.stringify(saved), /private follow-up/);
+    const restored = harness(t, JSON.parse(JSON.stringify(saved)));
+    restored.swarm.model("qa", "host/next");
+    await settle();
+    assert.equal(restored.turns[0].prompt, live.turns[1].prompt);
+    assert.match(restored.turns[0].prompt, /first assignment/);
+    restored.turns[0].finish();
+    await settle();
+    assert.deepEqual(restored.state.pendingPosts, {});
+    assert.equal(restored.turns.length, 1);
+  }
+});
+
+test("restored pending IDs must be ordered, unique and addressed to their recipient", async t => {
+  const { swarm, state, lead } = harness(t);
+  swarm.add({ name: "qa", brief: "first" });
+  lead.post("@qa second");
+  lead.post("not for qa");
+  for (const qa of [[0], [1, 1], [2, 1], [3], [4]]) {
+    assert.throws(() => harness(t, { ...structuredClone(state), pendingPosts: { qa } }), /pending post/);
+  }
+  swarm.kill("qa");
+  assert.deepEqual(state.pendingPosts, {});
 });
 
 test("a failed coordinator delivery stays pending; transient persistence errors do not abort workers", async t => {
