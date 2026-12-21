@@ -412,6 +412,25 @@ test("a killed member's private address warns without forwarding the message", a
   assert.doesNotMatch(JSON.stringify([x.state().posts, x.branch, x.messages, x.wakes, x.notices]), /private-marker/);
 });
 
+test("the coordinator only uses shells enabled by Pi, including after queued steering", async t => {
+  const x = harness();
+  t.after(async () => { await x.event("session_shutdown"); });
+  x.h.loadout.push("powershell", "write");
+  await x.command("investigate");
+  assert.deepEqual(x.pools[0].tools, ["read", "edit", "powershell", "write"]);
+  const gate = (toolName: string) => x.event("tool_call", { toolName });
+  assert.equal(await gate("powershell"), undefined);
+  for (const name of ["bash", "edit", "write", "Agent"]) assert.ok(await gate(name), name);
+  await x.call("post_message", { text: "[done] Checked" });
+  assert.ok(await gate("powershell"));
+  x.h.loadout = x.h.loadout.filter(name => name !== "powershell");
+  await x.event("message_end", { message: { role: "user", content: "more" } });
+  assert.equal(await gate("read"), undefined);
+  assert.ok(await gate("powershell"));
+  await x.command("stop");
+  assert.deepEqual(x.h.loadout, ["read", "edit", "Agent", "misc", "write"]);
+});
+
 test("finish preserves unrelated tool changes and an immutable, linearly journaled board", async t => {
   const x = harness();
   t.after(async () => { await x.event("session_shutdown"); });
@@ -499,6 +518,34 @@ test("parked TUI accepts private input and fresh work on the original coordinato
   await x.command("resume");
   assert.match(x.notices.at(-1)!, /stopped/i);
   assert.equal(x.pools.length, 1);
+});
+
+test("worker posts cannot unlock report-only calls before a coordinator wake is delivered", async t => {
+  const x = harness();
+  t.after(async () => { await x.event("session_shutdown"); });
+  x.h.loadout.push("bash");
+  await x.command("check");
+  await x.event("agent_start");
+  await x.add("qa");
+  await setImmediate();
+  const worker = x.runs[0][3];
+  const bash = () => x.event("tool_call", { toolName: "bash" });
+  const boundary = { entries: [], outcome: "completed" };
+  for (const completion of ["finish", "post_message"]) {
+    if (completion === "finish") await x.manage("finish", { summary: "Checked" });
+    else await x.call(completion, { text: "[done] Checked" });
+    worker.post("Unrelated update");
+    assert.equal(x.state().done, false); // The board reopened, not the coordinator.
+    assert.ok(await bash(), "sibling call");
+    await assert.rejects(x.call("read_board"), /Report results only/);
+    assert.equal(await x.event("turn_end", boundary), undefined);
+    worker.post("@coordinator new evidence");
+    await setImmediate();
+    assert.ok(await bash(), "pending wake during report");
+    assert.match(JSON.stringify(await x.event("agent_before_settle", boundary)), /new evidence/);
+    assert.equal(await bash(), undefined);
+    await x.manage("status");
+  }
 });
 
 test("finish does not lose a pending report, a queued task or a later worker wake", async t => {

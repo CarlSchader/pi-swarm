@@ -169,6 +169,16 @@ export default function swarmExtension(pi: ExtensionAPI, runtime: Runtime = { ca
     show(ctx, state);
   }
 
+  function deliver(live: Live, userTask: boolean) {
+    if (userTask || live.swarm.state.done) live.swarm.followUp();
+    if (userTask) live.owesReply = true;
+    if (!live.reportOnly) return;
+    live.reportOnly = false;
+    // Queued messages and agent_before_settle can reuse a report-only loadout.
+    // Refresh visibility using Pi's current selection, not a saved tool list.
+    pi.setActiveTools(pi.getActiveTools());
+  }
+
   function connect(ctx: ExtensionCommandContext, task?: string) {
     if (!ctx.isIdle()) throw new Error("Wait for Pi to finish before starting or resuming a swarm.");
     if (policy instanceof Error) throw policy;
@@ -199,7 +209,11 @@ export default function swarmExtension(pi: ExtensionAPI, runtime: Runtime = { ca
       wake(text) {
         if (active?.workers === workers) active.inbox.push(text);
       },
-      changed: save,
+      changed(state) {
+        // Any worker post can reopen the board. Only delivery reopens the coordinator.
+        if (state.done) live.reportOnly = true;
+        save(state);
+      },
       notify(text) { if (active?.workers === workers) ctx.ui.notify(plain(text), "warning"); },
     };
     // Validate the entire roster and delivery queues before creating any worker resources.
@@ -223,11 +237,8 @@ export default function swarmExtension(pi: ExtensionAPI, runtime: Runtime = { ca
     // Keep the user's actual Pi selection; a journal entry cannot switch providers.
     state.members.find(m => m.role === "coordinator")!.model = model;
     const live: Live = {
-      swarm, workers, save,
-      inbox: coordinatorInbox(pi, ctx, state, userTask => {
-        if (userTask || state.done) swarm.followUp();
-        if (userTask) live.owesReply = true;
-      }),
+      swarm, workers, save, reportOnly: state.done,
+      inbox: coordinatorInbox(pi, ctx, state, userTask => deliver(live, userTask)),
       owesReply: false, answering: false, headless: !ctx.hasUI,
       remove: name => workers.remove(name),
       wait() {
@@ -382,7 +393,7 @@ export default function swarmExtension(pi: ExtensionAPI, runtime: Runtime = { ca
   });
   pi.on("before_agent_start", event => {
     if (!active) return;
-    if (event.messageType === "user" && active.swarm.state.done) active.swarm.followUp();
+    if (event.messageType === "user" && active.reportOnly) deliver(active, true);
     const options = event.systemPromptOptions;
     const guidance = instructions(active.headless);
     options.sections.pi_swarm = guidance;
@@ -408,11 +419,8 @@ export default function swarmExtension(pi: ExtensionAPI, runtime: Runtime = { ca
   });
   pi.on("message_end", ({ message }) => {
     if (!active) return;
-    if (message.role === "user") {
-      // Pi delivers steering and queued follow-ups without another before_agent_start.
-      active.swarm.followUp();
-      active.owesReply = true;
-    }
+    // Includes Pi steering and follow-ups delivered without another before_agent_start.
+    if (message.role === "user") deliver(active, true);
     if (message.role === "assistant" && message.content.some(c => c.type === "text" && c.text.trim())) {
       active.owesReply = false;
     }

@@ -34,12 +34,12 @@ For ongoing steering, use interactive Pi or `--mode rpc`. RPC clients receive pu
 
 ```text
 /swarm Add tests for dates.ts and prices.ts. Assign one worker per file and a verifier to review both diffs and run npm test.
-/swarm Investigate slow startup with three read-only workers covering imports, config and plugins. Rank the evidence without editing files.
+/swarm Investigate slow startup. Have workers time imports and plugin loading, then rank the evidence without editing files.
 ```
 
-Start while idle. `/swarm` shows help; Tab completes commands. The coordinator posts public briefs and delegates implementation and verification. One verifier per 2–4 workers is guidance, not a completion gate. Check the evidence yourself.
+Start while idle. `/swarm` shows help; Tab completes commands. The coordinator posts public briefs and delegates implementation. It can also use the current Pi session's enabled shell (`bash` or `powershell`) for investigation, tests and HTTP checks via installed CLI tools. Direct `edit`, `write` and other agent tools stay blocked. One verifier per 2–4 workers is guidance, not a completion gate. Check the evidence yourself.
 
-**Done is not stopped.** In interactive Pi and RPC, the coordinator's `[done]` summary pauses monitoring without cancelling workers or losing their histories. Late results can still arrive. Send an ordinary follow-up or `/swarm <follow-up>` to the **same team**. The coordinator continues to delegate rather than executing commands or editing files itself until `/swarm stop`.
+**Done is not stopped.** In interactive Pi and RPC, the coordinator's `[done]` summary pauses monitoring without cancelling workers or losing their histories. The final turn is report-only. Late results can still arrive. Send an ordinary follow-up or `/swarm <follow-up>` to resume work with the **same team** and its enabled tools.
 
 For example, after Done with a worker named `api`:
 
@@ -87,14 +87,16 @@ If you use `agent-session-sync`, keep opening the original session under `<agent
 
 ## Worker policy
 
-Each worker wake launches Pi in RPC mode. Permission hooks reload; in-memory grants don't transfer. Use RPC-compatible hooks: startup dialogs and TUI-only prompts aren't supported. Workers get the parent's enabled core tools plus board tools, not built-in MCP. Read-only workers lack shell and write tools.
+Each worker wake launches Pi in RPC mode. Permission hooks reload; in-memory grants don't transfer. Use RPC-compatible hooks: startup dialogs and TUI-only prompts aren't supported. Workers and helpers inherit the core tools enabled when the swarm connects, including any enabled shell, plus board tools, not built-in MCP. Pi's tool restrictions and permission hooks still apply.
+
+Reserve `readOnly: true` for explicit file-only work. It removes shell, edit and write tools from that worker and all descendants. If a later assignment needs commands and they're permitted, ask the coordinator to add a fresh worker under a new name without `readOnly`. Reusing or resuming a read-only worker won't lift the restriction.
 
 - At **session start**, pi-swarm captures project trust and launch flags. For trusted projects it fingerprints conventional locations: `.pi/settings.json`, `.pi/mcp.json`, `.pi/SYSTEM.md`, `.pi/APPEND_SYSTEM.md`, the `.pi/{extensions,skills,themes,prompts}` trees and `.agents/skills` in the project and its ancestors (excluding the home directory). Changes to trust or fingerprints, links, special files, or a scan over 4,096 entries or 32 MiB can block launches.
 - **The fingerprint doesn't follow references.** If `.pi/settings.json` lists `../gate.ts`, the settings are checked, not that file. Package contents, imports and CLI extensions outside the scanned locations can change between wakes. Review and protect these separately.
 - Explicit `-e` extensions and boolean extension flags carry over. Extension flags with values block launch rather than copying potentially sensitive arguments. Wrappers must preserve trust and extension flags.
 - **Trusted project installs work in the shared workspace.** Isolation requires matching fingerprints in both copies. Pi-swarm refuses to relocate nonempty `packages`, `extensions`, `skills`, `themes` or `prompts` lists in trusted `.pi/settings.json`, including the package added by `pi install --local`. Adding `-e` doesn't override those lists.
 
-**Not a sandbox.** Workers inherit your environment and Pi agent directory. Pi doesn't ask before every action. Review extensions and limit credentials.
+**Not a sandbox.** Even with direct editing tools blocked, shell commands can change files, access credentials and contact network services. Workers inherit your environment and Pi agent directory. Pi doesn't ask before every action. Review extensions and limit credentials and network access.
 
 ## Files and privacy
 

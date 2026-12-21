@@ -199,7 +199,8 @@ test("a helper launched via the board cannot shed its parent's read-only or isol
   } });
   assert.equal(result, "delegated");
   assert.ok(child);
-  assert.deepEqual(child.tools, [...publicTools, "read"].sort());
+  assert.deepEqual(owner.tools, [...publicTools, "read"].sort());
+  assert.deepEqual(child.tools, owner.tools);
   assert.notEqual(owner.cwd, cwd);
   assert.notEqual(child.cwd, cwd);
   assert.notEqual(child.cwd, owner.cwd);

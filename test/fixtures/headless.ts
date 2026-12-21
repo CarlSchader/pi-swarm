@@ -10,6 +10,16 @@ export default function fixture(pi: ExtensionAPI) {
     });
     return;
   }
+  pi.on("tool_call", event => {
+    if (event.toolName === "bash") return { block: true, reason: "Fixture shell denied" };
+  });
+  pi.on("agent_end", ({ messages }) => {
+    const last = messages.at(-1);
+    if (last?.role === "assistant" && last.content.some(c => c.type === "text" && c.text === "First report")) {
+      pi.setActiveTools(pi.getActiveTools().filter(name => name !== "read"));
+      pi.sendUserMessage("/swarm Check again", { expandPromptTemplates: true });
+    }
+  });
   let queued = false;
   pi.on("agent_settled", (_event, ctx) => {
     const last = ctx.sessionManager.buildSessionProjection().messages.at(-1);
