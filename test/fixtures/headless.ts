@@ -10,6 +10,9 @@ export default function fixture(pi: ExtensionAPI) {
     });
     return;
   }
+  pi.on("tool_call", event => {
+    if (event.toolName === "bash") return { block: true, reason: "Fixture shell denied" };
+  });
   let queued = false;
   pi.on("agent_settled", (_event, ctx) => {
     const last = ctx.sessionManager.buildSessionProjection().messages.at(-1);

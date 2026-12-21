@@ -16,7 +16,7 @@ const pi = join(root, "node_modules/.bin/pi");
 interface Completion {
   model: string;
   messages: { content: unknown }[];
-  tools: { function: { name: string } }[];
+  tools?: { function: { name: string } }[];
 }
 
 test("/swarm: cancellation, parked follow-ups, helper, saved Pi resume, privacy and hard stop", {
@@ -40,6 +40,8 @@ test("/swarm: cancellation, parked follow-ups, helper, saved Pi resume, privacy 
   const agent = join(home, "agent");
   mkdirSync(cwd);
   mkdirSync(agent);
+  // Keep the child PATH limited to Node even where /bin/bash is absent (e.g. NixOS).
+  writeFileSync(join(agent, "settings.json"), JSON.stringify({ shellPath: "/bin/sh" }));
   writeFileSync(join(agent, "models.json"), JSON.stringify({ providers: { local: {
     api: "openai-completions", baseUrl: `http://127.0.0.1:${address.port}/v1`, apiKey: "unused",
     models: ["lead", "author", "review", "lint"].map(id => ({ id })),
@@ -102,7 +104,7 @@ test("/swarm: cancellation, parked follow-ups, helper, saved Pi resume, privacy 
   let callId = 0;
   async function next(expected?: string) {
     const [request, response]: [NodeJS.ReadableStream, ServerResponse] = (await requests.next()).value;
-    const { model, messages, tools } = await json(request) as Completion;
+    const { model, messages, tools = [] } = await json(request) as Completion;
     if (expected) assert.equal(model, expected);
     const names = tools.map(tool => tool.function.name);
     const history = JSON.stringify(messages);
@@ -160,8 +162,14 @@ test("/swarm: cancellation, parked follow-ups, helper, saved Pi resume, privacy 
     return { file: files[0], history };
   }
   function coordinator(turn: Awaited<ReturnType<typeof next>>) {
-    assert.ok(!turn.names.some(name => ["bash", "edit", "write"].includes(name)));
-    for (const name of ["swarm", "swarm_wait", "post_message", "post_board", "read_board"]) assert.ok(turn.names.includes(name));
+    assert.ok(!turn.names.some(name => ["edit", "write"].includes(name)));
+    for (const name of ["bash", "swarm", "swarm_wait", "post_message", "post_board", "read_board"]) assert.ok(turn.names.includes(name));
+  }
+  async function checkShell(turn: Awaited<ReturnType<typeof next>>) {
+    turn.reply("", ["bash", { command: "printf 'shell:%s' ok" }]);
+    const result = await next(turn.model);
+    assert.match(result.last, /shell:ok/);
+    return result;
   }
 
   async function scenario() {
@@ -184,7 +192,7 @@ test("/swarm: cancellation, parked follow-ups, helper, saved Pi resume, privacy 
     const start = await next("lead");
     assert.match(start.last, /Check the build/);
     coordinator(start);
-    start.reply("", ["swarm", { action: "add", name: "author", brief: "Run tests", model: "local/author" }],
+    (await checkShell(start)).reply("", ["swarm", { action: "add", name: "author", brief: "Run tests", model: "local/author" }],
       ["swarm", { action: "add", name: "review", role: "verifier", brief: "Check results", model: "local/review" }]);
 
     const { author, lead, review } = await parallel("author", "lead", "review");
@@ -192,7 +200,7 @@ test("/swarm: cancellation, parked follow-ups, helper, saved Pi resume, privacy 
     assert.ok(author.names.includes("swarm"));
     assert.match(author.last, /Run tests/);
     assert.match(review.last, /Check results/);
-    author.reply("", ["post_board", { text: "Build green", progress: "done" }]);
+    (await checkShell(author)).reply("", ["post_board", { text: "Build green", progress: "done" }]);
     const posted = await next("author");
     assert.match(posted.last, /Posted #3/);
     await posted.settle();
@@ -218,7 +226,7 @@ test("/swarm: cancellation, parked follow-ups, helper, saved Pi resume, privacy 
     assert.match(wake.last, /Checks confirmed/);
     wake.reply("", ["swarm", { action: "finish", summary: "Build verified" }]);
     const report = await next("lead");
-    assert.ok(!report.names.some(name => ["bash", "edit", "write"].includes(name)));
+    assert.deepEqual(report.names, []);
     await report.settle("All checks passed.");
 
     await handled("/swarm board");
@@ -250,7 +258,7 @@ test("/swarm: cancellation, parked follow-ups, helper, saved Pi resume, privacy 
     const helpers = await parallel("author", "lint");
     assert.match(helpers.author.last, /@lint/);
     assert.match(helpers.lint.last, /Check syntax only/);
-    assert.ok(!helpers.lint.names.some(name => ["bash", "write", "edit"].includes(name)));
+    assert.ok(!helpers.lint.names.some(name => ["bash", "powershell", "write", "edit"].includes(name)));
     helpers.lint.reply("", ["post_message", { text: "[done] Syntax green" }], ["swarm_wait", {}]);
     await once(idle, "lint", { signal: t.signal });
     helpers.author.reply("", ["swarm", { action: "kill", name: "lint" }]);
@@ -306,6 +314,7 @@ test("/swarm: cancellation, parked follow-ups, helper, saved Pi resume, privacy 
     assert.match(summary.last, /Build green/);
     summary.reply("", ["post_message", { text: "[done] Summary sent" }]);
     const reporting = await next("lead");
+    assert.deepEqual(reporting.names, []);
     // This arrives after [done] but before settlement. Pi does not run another
     // before_agent_start when consuming this queue inside the current run.
     assert.equal((await rpc({ type: "follow_up", message: "Who checked syntax?" })).disposition, "queued");
@@ -313,7 +322,7 @@ test("/swarm: cancellation, parked follow-ups, helper, saved Pi resume, privacy 
     const queued = await next("lead");
     coordinator(queued);
     assert.match(queued.last, /Who checked syntax/);
-    queued.reply("", ["swarm", { action: "status" }]);
+    (await checkShell(queued)).reply("", ["swarm", { action: "status" }]);
     const roster = await next("lead");
     assert.match(roster.last, /@lint.*killed/);
     roster.reply("", ["post_message", { text: "[done] Ownership confirmed" }]);

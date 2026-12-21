@@ -409,8 +409,11 @@ export default function swarmExtension(pi: ExtensionAPI, runtime: Runtime = { ca
   pi.on("message_end", ({ message }) => {
     if (!active) return;
     if (message.role === "user") {
-      // Pi delivers steering and queued follow-ups without another before_agent_start.
+      // Pi prepares the report-only loadout BEFORE delivering queued user messages,
+      // without another before_agent_start. Refresh visibility, not the selection.
+      const wasDone = active.swarm.state.done;
       active.swarm.followUp();
+      if (wasDone) pi.setActiveTools(pi.getActiveTools());
       active.owesReply = true;
     }
     if (message.role === "assistant" && message.content.some(c => c.type === "text" && c.text.trim())) {

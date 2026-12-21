@@ -16,7 +16,8 @@ const add: Reply = ["swarm", { action: "add", name: "qa", role: "verifier", brie
 const park: Reply = ["swarm_wait", {}];
 
 // A local scripted completions endpoint; no credentials, user configuration, or external calls.
-async function run(t: TestContext, mode: "print" | "json", task: string, lead: Reply[], review: Reply[] = [], resume?: "saved" | "trusted-copy") {
+async function run(t: TestContext, mode: "print" | "json", task: string, lead: Reply[], review: Reply[] = [],
+  resume?: "saved" | "trusted-copy", ...flags: string[]) {
   const home = mkdtempSync(join(tmpdir(), "pi-swarm-headless-"));
   let interrupt: () => void;
   const requests: { model: string; history: string; tools: string[] }[] = [];
@@ -64,7 +65,7 @@ async function run(t: TestContext, mode: "print" | "json", task: string, lead: R
       ...(mode === "print" ? ["-p"] : ["--mode", "json"]), "--model", "local/lead",
       ...(resume ? ["--session", session] : ["--no-session"]),
       resume === "trusted-copy" ? "--approve" : "--no-approve", "--no-context-files", "--no-skills", "--no-extensions", "-e", root,
-      "-e", join(import.meta.dirname, "fixtures/headless.ts"), `/swarm ${command}`,
+      "-e", join(import.meta.dirname, "fixtures/headless.ts"), ...flags, `/swarm ${command}`,
     ], {
       cwd: home, stdio: ["ignore", "pipe", "pipe"], timeout: 12_000,
       env: { HOME: home, TMPDIR: home, PATH: dirname(process.execPath),
@@ -120,18 +121,27 @@ for (const mode of ["print", "json"] as const) {
   });
 }
 
-test("Pi blocks writes alongside finish and while reporting; settlement releases the gate", async t => {
+test("disabling bash in Pi also removes it from ordinary workers", async t => {
+  const result = await run(t, "print", "check", [add, park, "Done"], ["Checked"], undefined, "--tools", "-bash");
+  assert.equal(result.code, 0, result.stderr);
+  assert.ok(result.requests.some(r => r.model === "review" && r.tools.includes("write")));
+  for (const { tools } of result.requests) assert.ok(!tools.includes("bash") && !tools.includes("powershell"));
+});
+
+test("Pi honors permission hooks and blocks shells and writes alongside finish and while reporting", async t => {
   const write: Call = ["write", { path: "forbidden", content: "no" }];
+  const shell: Call = ["bash", { command: "printf denied" }];
   const result = await run(t, "print", "check", [
-    [["swarm", { action: "finish", summary: "No changes" }], write], write, "Draft report", "Final report",
+    shell, [["swarm", { action: "finish", summary: "No changes" }], write, shell], [write, shell], "Draft report", "Final report",
   ]);
   assert.equal(result.code, 0, result.stderr);
   assert.equal(existsSync(join(result.home, "forbidden")), false);
-  const [initial, report, retry, unrelated] = result.requests;
-  assert.ok(initial.tools.includes("swarm"));
-  for (const step of [report, retry]) {
-    assert.ok(!step.tools.some(n => ["swarm", "post_message", "post_board", "read_board", "swarm_wait", "write", "bash", "edit"].includes(n)));
-    assert.match(step.history, /Report results only/);
+  const [initial, denied, report, retry, unrelated] = result.requests;
+  assert.ok(initial.tools.includes("swarm") && initial.tools.includes("bash"));
+  assert.match(denied.history, /Fixture shell denied/);
+  for (const [index, step] of [report, retry].entries()) {
+    assert.deepEqual(step.tools, []);
+    assert.equal(step.history.match(/Report results only/g)?.length, 2 * (index + 1));
   }
   assert.ok(unrelated.tools.includes("write") && !unrelated.tools.includes("swarm"));
 });

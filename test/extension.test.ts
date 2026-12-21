@@ -412,6 +412,25 @@ test("a killed member's private address warns without forwarding the message", a
   assert.doesNotMatch(JSON.stringify([x.state().posts, x.branch, x.messages, x.wakes, x.notices]), /private-marker/);
 });
 
+test("the coordinator only uses shells enabled by Pi, including after queued steering", async t => {
+  const x = harness();
+  t.after(async () => { await x.event("session_shutdown"); });
+  x.h.loadout.push("powershell", "write");
+  await x.command("investigate");
+  assert.deepEqual(x.pools[0].tools, ["read", "edit", "powershell", "write"]);
+  const gate = (toolName: string) => x.event("tool_call", { toolName });
+  assert.equal(await gate("powershell"), undefined);
+  for (const name of ["bash", "edit", "write", "Agent"]) assert.ok(await gate(name), name);
+  await x.call("post_message", { text: "[done] Checked" });
+  assert.ok(await gate("powershell"));
+  x.h.loadout = x.h.loadout.filter(name => name !== "powershell");
+  await x.event("message_end", { message: { role: "user", content: "more" } });
+  assert.equal(await gate("read"), undefined);
+  assert.ok(await gate("powershell"));
+  await x.command("stop");
+  assert.deepEqual(x.h.loadout, ["read", "edit", "Agent", "misc", "write"]);
+});
+
 test("finish preserves unrelated tool changes and an immutable, linearly journaled board", async t => {
   const x = harness();
   t.after(async () => { await x.event("session_shutdown"); });

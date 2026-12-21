@@ -21,7 +21,7 @@ export const manageSchema = Type.Object({
   workspace: Type.Optional(Type.Enum(["inherit", "share", "branch"] as const, { type: "string",
     description: "Use the existing checkout, a linked worktree, or an independent local clone" })),
   isolated: Type.Optional(Type.Boolean({ description: "Legacy alias for a separate working copy" })),
-  readOnly: Type.Optional(Type.Boolean({ description: "Restrict worker to read-only tools" })),
+  readOnly: Type.Optional(Type.Boolean({ description: "For explicit file-only work: disable shell, edit and write for this worker and all descendants. Omit for command-based checks." })),
   fork,
   forkFrom: fork,
   model: Type.Optional(Type.String({ description: "Exact provider/model for add or model" })),
