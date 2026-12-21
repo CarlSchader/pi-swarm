@@ -1,3 +1,4 @@
+import { setImmediate } from "node:timers/promises";
 import type { AgentBeforeSettleEvent, ExtensionAPI, ExtensionCommandContext, TurnEndEvent } from "@earendil-works/pi-coding-agent";
 import type { State } from "./types.ts";
 
@@ -8,6 +9,7 @@ export function coordinatorInbox(pi: ExtensionAPI, ctx: ExtensionCommandContext,
   let moreAfter: number | undefined;
   let closed = false;
   let settling: Promise<void> | undefined;
+  let interrupted = false;
 
   function pending() {
     return !closed && !state.stopped && (task !== undefined || pages.length > 0);
@@ -44,7 +46,13 @@ export function coordinatorInbox(pi: ExtensionAPI, ctx: ExtensionCommandContext,
   // isIdle() also returns true *during* agent_settled. Observe the entire run without
   // blocking its handlers, so a late arrival can't become an uncancellable deferred action.
   function settled(): Promise<void> {
-    return settling ??= ctx.waitForIdle().then(() => {
+    return settling ??= ctx.waitForIdle().then(async () => {
+      // TUI /tree awaits abort() before it can reach session_before_tree and close us.
+      // Keep arrivals queued through that continuation, then recheck both pending and idle.
+      if (interrupted) {
+        interrupted = false;
+        await setImmediate();
+      }
       settling = undefined;
       deliverIfIdle();
     });
@@ -64,6 +72,10 @@ export function coordinatorInbox(pi: ExtensionAPI, ctx: ExtensionCommandContext,
   const offSettle = pi.on("agent_before_settle", flush);
   return {
     settled, pending,
+    interrupt() {
+      interrupted = true;
+      void settled();
+    },
     task(text: string) {
       if (task !== undefined) throw new Error("A swarm follow-up is already queued. Steer in chat or wait for it to run.");
       task = text;

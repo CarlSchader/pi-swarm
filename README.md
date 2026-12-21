@@ -78,6 +78,8 @@ Open the original saved Pi session in its original trusted project. Check `/sess
 
 Neither command runs a model or restores processes or unsent private messages. Send new instructions in chat or message a worker to continue.
 
+If saving a recovery fails, fix the storage problem and reopen the session. Use `/swarm recover` if the board still says **stopped**. Otherwise, `/swarm resume` can finish verifying the recorded recovery.
+
 Both commands check Pi's project trust, session ID, file, working directory and latest journal on the current branch against a local receipt under `<agent-dir>/swarm/`. Copied, imported, forked, rewound and unverified older boards cannot reconnect. Neither can `--no-session` runs or sessions missing their receipt. Start a new team with `/swarm <task>` instead.
 
 If you use `agent-session-sync`, keep opening the original session under `<agent-dir>/sessions/`. Pi-swarm accepts one backup hard link at the identical relative path under the private `$XDG_STATE_HOME/agent-session-sync/stage/pi/` directory (default `~/.local/state/agent-session-sync/stage/pi/`). It verifies both names refer to the same file. Unrecognized hard links, linked receipts and linked worker recordings remain blocked.

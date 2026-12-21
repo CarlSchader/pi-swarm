@@ -154,21 +154,15 @@ export default function swarmExtension(pi: ExtensionAPI, runtime: Runtime = { ca
     if (!board) throw new Error("No saved swarm on this branch. Use /swarm <task> to start one.");
     // Verify and record the same copy, leaving the passive view untouched if activation fails.
     const state = structuredClone(board);
-    verifyResume(ctx, state, action);
-    return state;
-  }
-
-  function recorder(ctx: ExtensionContext, restored?: State) {
-    const append = journal(pi, restored);
-    return (state: State) => append(state) && remember(ctx, state);
+    return { state, stageRecovery: verifyResume(ctx, state, action) };
   }
 
   // Revoke resume without connecting, touching any worker directory, or aborting ordinary Pi.
   function stopSaved(ctx: ExtensionContext) {
-    const state = verifiedBoard(ctx, "resume");
-    const write = recorder(ctx, state);
+    const { state } = verifiedBoard(ctx, "resume");
+    const append = journal(pi, state);
     state.stopped = state.done = true;
-    write(state);
+    if (append(state)) remember(ctx, state);
     show(ctx, state);
   }
 
@@ -188,13 +182,13 @@ export default function swarmExtension(pi: ExtensionAPI, runtime: Runtime = { ca
     const restoring = typeof request === "string";
     if (policy instanceof Error) throw policy;
     const model = requireModel(ctx, ctx.model && modelId(ctx.model));
-    const state = restoring ? verifiedBoard(ctx, request) : Swarm.initial(request.task, model);
-    const write = recorder(ctx, restoring ? state : undefined);
+    const { state, stageRecovery } = restoring ? verifiedBoard(ctx, request) : { state: Swarm.initial(request.task, model) };
+    const append = journal(pi, restoring ? state : undefined);
     function save(state: State) {
       if (active?.workers !== workers) return;
       active.progress?.();
       try {
-        write(state);
+        if (append(state)) remember(ctx, state);
       } catch (error) {
         ctx.ui.notify(plain(`Failed to save the swarm board or resume details: ${error}`), "error");
       }
@@ -255,8 +249,15 @@ export default function swarmExtension(pi: ExtensionAPI, runtime: Runtime = { ca
     };
     active = live;
     setSwarmTools(pi, true);
-    // Recovery must commit both the continuation and its receipt before replacing the stopped view.
-    if (request === "recover" && !write(state)) throw new Error("Could not save swarm recovery.");
+    if (request === "recover") {
+      try {
+        if (!stageRecovery || !append(state, stageRecovery)) throw new Error("Missing recovery checkpoint.");
+        verifyResume(ctx, state); // Finalize the same transition a reload would verify.
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        throw new Error(`Could not save swarm recovery: ${reason}\nReload and use /swarm recover if stopped, otherwise /swarm resume.`);
+      }
+    }
     show(ctx, state, workers);
     if (request !== "recover") save(state);
     // A custom trigger marks Pi busy synchronously. Reconnecting never starts a turn.
@@ -419,6 +420,7 @@ export default function swarmExtension(pi: ExtensionAPI, runtime: Runtime = { ca
     if (event.aborted) {
       if (ctx.mode !== "tui") return stop("Swarm cancelled.");
       active.owesReply = false;
+      active.inbox.interrupt();
       active.swarm.interruptCoordinator();
       return ctx.ui.notify("Coordinator turn interrupted. Swarm still connected; workers may continue. Use /swarm stop to end it.");
     }

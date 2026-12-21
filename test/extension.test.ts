@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import test, { type TestContext } from "node:test";
-import { SessionManager, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, type ExtensionToolContext, type ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai";
+import {
+  createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager,
+  type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, type ExtensionToolContext, type ToolDefinition,
+} from "@earendil-works/pi-coding-agent";
 import extension from "../src/index.ts";
 import { remember } from "../src/resume.ts";
 import { journal, restoreBoard } from "../src/swarm-history.ts";
@@ -365,6 +369,7 @@ test("TUI interruption leaves the same team connected for late results, DMs and 
   await x.command("check again");
   assert.equal(x.messages.length, 1);
   await x.event("agent_settled", { aborted: true });
+  await setImmediate();
   assert.equal(x.messages[1][0].content, "/swarm check again");
   assert.deepEqual(x.messages[1][1], { triggerTurn: true });
   assert.equal(x.state(), state);
@@ -390,8 +395,11 @@ test("pending and mid-interrupt reports wake the TUI coordinator exactly once af
   assert.equal(await x.event("turn_end", boundary), undefined);
   assert.equal(x.wakes.length, 0);
   await x.event("agent_settled", { aborted: true });
+  assert.equal(x.wakes.length, 0);
+  tools.post("@coordinator after Esc");
+  await setImmediate();
   assert.equal(x.wakes.length, 1);
-  assert.deepEqual(String(x.wakes[0][0].content).match(/\w+ Esc/g), ["before Esc", "during Esc"]);
+  assert.deepEqual(String(x.wakes[0][0].content).match(/\w+ Esc/g), ["before Esc", "during Esc", "after Esc"]);
   assert.deepEqual(x.wakes[0][1], { triggerTurn: true });
   await x.event("agent_start");
   assert.equal(await x.event("turn_end", boundary), undefined);
@@ -423,7 +431,52 @@ test("TUI interruption alone neither triggers a stall wake nor unlocks a final r
   assert.equal(x.messages.length, 2);
   assert.equal(x.wakes.length, 0);
   await x.command("verify again");
+  await setImmediate();
   await x.manage("status");
+});
+
+test("Pi TUI can abort then navigate the tree before a queued swarm follow-up starts", { timeout: 10_000 }, async t => {
+  const cwd = mkdtempSync(join(tmpdir(), "pi-swarm-tree-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const faux = fauxProvider({ api: "offline", models: [{ id: "lead" }] });
+  let started!: () => void;
+  const streaming = new Promise<void>(resolve => { started = resolve; });
+  faux.setResponses([async (_ctx, options) => {
+    started();
+    await new Promise<void>(resolve => options!.signal!.addEventListener("abort", () => resolve(), { once: true }));
+    return fauxAssistantMessage("aborted");
+  }, fauxAssistantMessage("unexpected follow-up")]);
+  const settingsManager = SettingsManager.inMemory();
+  const resourceLoader = new DefaultResourceLoader({
+    cwd, agentDir: cwd, settingsManager, noExtensions: true, noSkills: true, noContextFiles: true,
+    extensionFactories: [pi => { pi.registerProvider(faux.provider); extension(pi); }],
+  });
+  await resourceLoader.reload();
+  const sessionManager = SessionManager.inMemory(cwd);
+  const target = sessionManager.appendCustomEntry("before-swarm", {});
+  const { session } = await createAgentSession({
+    cwd, agentDir: cwd, model: faux.getModel(), settingsManager, resourceLoader, sessionManager,
+  });
+  t.after(() => session.dispose());
+  const unused = async () => assert.fail("Unexpected session action");
+  await session.bindExtensions({
+    mode: "tui", uiContext: session.extensionRunner.getUIContext(),
+    commandContextActions: {
+      waitForIdle: () => session.waitForIdle(), // The SDK default is a no-op, unlike the TUI.
+      newSession: unused, fork: unused, navigateTree: unused, switchSession: unused, reload: unused,
+    },
+  });
+  await session.modelRuntime.setRuntimeApiKey("faux", "unused");
+  await session.prompt("/swarm check");
+  assert.ok(session.isStreaming);
+  await streaming;
+  await session.prompt("/swarm queued follow-up");
+  await session.abort();
+  assert.equal((await session.navigateTree(target)).cancelled, false);
+  await setImmediate();
+  assert.equal(faux.state.callCount, 1);
+  assert.ok(!session.getActiveToolNames().includes("swarm"));
+  assert.ok(sessionManager.getEntries().some(e => e.type === "custom" && (e.data as State)?.stopped));
 });
 
 test("stop can cancel startup and discards only unsent coordinator reports", async () => {
@@ -897,6 +950,52 @@ test("recovery cannot overlap stop or report success without saving the continua
   assert.equal(restoreBoard(x.ctx)!.stopped, false);
   assert.equal(x.messages.length, 1);
   await x.event("session_shutdown");
+});
+
+test("receipt EACCES before or after append can be retried after a session reload", {
+  skip: process.platform === "win32" || process.getuid?.() === 0,
+}, async t => {
+  const x = savedHarness(t);
+  await x.command("original");
+  await x.event("agent_settled", { aborted: false });
+  await x.command("stop");
+  const file = x.manager.getSessionFile()!;
+  const dir = join(process.env.PI_CODING_AGENT_DIR!, "swarm");
+  const receipt = join(dir, readdirSync(dir)[0]);
+  const before = readFileSync(file);
+  const original = readFileSync(receipt);
+  const reload = async () => {
+    await x.event("session_shutdown");
+    const manager = SessionManager.open(file);
+    Object.assign(x.ctx, { sessionManager: manager });
+    x.pi.appendEntry = (type, data) => manager.appendCustomEntry(type, data);
+    await x.event("session_start");
+  };
+  for (const failAfterAppend of [false, true]) {
+    const append = x.pi.appendEntry;
+    try {
+      if (failAfterAppend) x.pi.appendEntry = (tag, data) => { append(tag, data); chmodSync(dir, 0o500); };
+      else chmodSync(dir, 0o500);
+      await x.command("recover");
+      assert.match(x.notices.at(-1)!, /Could not save.*EACCES.*Reload/s);
+      assert.ok(!x.views.at(-1)!.connected?.() && !x.h.loadout.includes("swarm"));
+    } finally { chmodSync(dir, 0o700); }
+    if (!failAfterAppend) {
+      assert.deepEqual(readFileSync(file), before);
+      assert.deepEqual(readFileSync(receipt), original);
+    }
+    await reload();
+    assert.equal(x.state().stopped, !failAfterAppend);
+  }
+  const after = readFileSync(file);
+  for (let i = 0; i < 2; i++) {
+    await x.command("resume");
+    assert.match(x.notices.at(-1)!, /Swarm reconnected/);
+    assert.equal(readFileSync(receipt).length, 64);
+    assert.deepEqual(readFileSync(file), after);
+    await reload();
+  }
+  assert.equal(x.messages.length, 1);
 });
 
 test("recover rejects an untrusted or invalid stopped roster before activating tools or workers", async t => {

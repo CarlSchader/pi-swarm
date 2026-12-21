@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { Channel, Member, Post, State } from "./types.ts";
 
@@ -60,7 +61,7 @@ export function journal(pi: ExtensionAPI, restored?: State) {
   const members = new Map(restored?.members.map(m => [m.name, JSON.stringify(m)]));
   const channels = new Map(restored?.channels?.map(c => [c.name, JSON.stringify(c)]));
   const cursors = new Map(Object.entries(restored?.cursors ?? {}));
-  return (state: State) => {
+  return (state: State, stageRecovery?: (data: unknown) => void) => {
     const { id, goal, title, done, stopped, posts, pendingPosts } = state;
     // Delivery can finish without a new post, cursor movement or a member state change.
     const next = pendingPosts && queues(pendingPosts);
@@ -76,7 +77,9 @@ export function journal(pi: ExtensionAPI, restored?: State) {
       id, title, done, stopped, cursors: Object.fromEntries(moved), offset, members: changed, channels: updates, posts: posts.slice(offset),
       ...(pendingDelta ? { pendingDelta } : { pendingPosts }),
       ...(lastHeader === undefined ? { goal } : {}),
+      ...(stageRecovery ? { recovery: randomUUID() } : {}),
     };
+    stageRecovery?.(entry);
     pi.appendEntry(journalTag, structuredClone(entry));
     offset = posts.length;
     lastHeader = current;

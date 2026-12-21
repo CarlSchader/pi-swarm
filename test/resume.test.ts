@@ -212,7 +212,8 @@ test("recover journals a waiting roster even when an old stopped frame masked in
   const ctx = context(manager);
   const saved = restoreBoard(ctx)!;
   assert.equal(saved.members.at(-1)!.state, "waiting");
-  verifyResume(ctx, saved, "recover");
+  const stage = verifyResume(ctx, saved, "recover");
+  assert.ok(stage);
   const save = writer(manager, saved);
   const prompts: string[] = [], wakes: string[] = [];
   const swarm = new Swarm(saved, {
@@ -225,7 +226,7 @@ test("recover journals a waiting roster even when an old stopped frame masked in
   assert.equal(saved.members.find(m => m.name === "api")!.wait, undefined);
   assert.deepEqual(saved.posts, state.posts);
   assert.deepEqual(saved.pendingPosts, {});
-  assert.ok(save(saved) && remember(ctx, saved));
+  assert.ok(save(saved, stage)); // Simulate interruption between the journal append and final receipt.
   const entry = manager.getLeafEntry();
   assert.ok(entry?.type === "custom");
   const delta = entry.data as State & { offset: number; pendingDelta: object };
@@ -235,6 +236,21 @@ test("recover journals a waiting roster even when an old stopped frame masked in
   assert.deepEqual(delta.pendingDelta, { coordinator: null, api: null });
   assert.equal(delta.stopped, false);
   assert.equal(delta.done, false);
+
+  // A staged receipt only authorizes this one delta, not an edit or a subsequent valid frame.
+  const interrupted = readFileSync(file);
+  assert.throws(() => verifyResume(context(manager, false), saved), /trusted project/);
+  const tampered = SessionManager.open(file);
+  const frame = tampered.getLeafEntry();
+  assert.ok(frame?.type === "custom");
+  (frame.data as State).members.at(-1)!.brief = "changed";
+  const altered = context(tampered);
+  assert.throws(() => verifyResume(altered, restoreBoard(altered)!), /Cannot verify/);
+  const extra = structuredClone(saved);
+  extra.title = "another frame";
+  save(extra);
+  assert.throws(() => verifyResume(ctx, extra), /Cannot verify/);
+  writeFileSync(file, interrupted);
   const next = context(SessionManager.open(file));
   assert.deepEqual(restoreBoard(next), saved);
   verifyResume(next, saved);
