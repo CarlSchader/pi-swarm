@@ -194,6 +194,14 @@ test("headless help and board make no model requests", async t => {
   assert.equal(help.requests.length + board.requests.length + remote.requests.length, 0);
 });
 
+test("recover is local guidance only in print and JSON modes", async t => {
+  for (const mode of ["print", "json"] as const) {
+    const result = await run(t, mode, "recover", []);
+    assert.match(result.stdout, /Use \/swarm recover in interactive or RPC mode/);
+    assert.equal(result.requests.length, 0);
+  }
+});
+
 test("resumed print info commands never replay the previous assistant answer", async t => {
   for (const [task, expected] of [["board", /Swarm: Saved project/], ["help", /quota heavy/i], ["stop", /^No active swarm\.$/]] as const) {
     const result = await run(t, "print", task, [], [], "saved");

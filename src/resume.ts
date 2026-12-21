@@ -85,35 +85,49 @@ function receipt(file: string, create: boolean) {
   return path;
 }
 
-/** Called synchronously after a successful journal append, never on passive restore. */
-export function remember(ctx: ExtensionContext, state: State): void {
-  const manager = ctx.sessionManager;
-  const file = manager.getSessionFile?.();
-  if (!file || !ctx.isProjectTrusted?.()) return;
-  const frame = manager.getLeafEntry?.() ?? manager.getBranch().at(-1);
-  const previous = heads.get(manager);
-  if (!frame || !isFrame(frame) || frame.id === previous?.entry) return;
-  if (frame.data?.id !== state.id) throw new Error("Wrong swarm journal; resume disabled.");
-  const head = advance(frame.data.goal === undefined ? previous : undefined, frame);
-  heads.set(manager, head);
-  const current = origin(ctx, file);
-  if (!current) return;
-  if (head.origin && head.origin !== current) throw new Error("Swarm session or project replaced; resume disabled.");
-  head.origin = current;
-  const path = receipt(file, true);
+function writeReceipt(path: string, proof: string) {
   const temp = `${path}.${randomUUID()}`;
-  writeFileSync(temp, hash([current, head.digest]), { flag: "wx", mode: 0o600 });
+  writeFileSync(temp, proof, { flag: "wx", mode: 0o600 });
   try { renameSync(temp, path); }
   catch (error) { unlinkSync(temp); throw error; }
 }
 
-/** Check the actual current branch again at opt-in, not just the cached UI state. */
-export function verifyResume(ctx: ExtensionContext, state: State): void {
-  if (state.stopped) throw new Error("This swarm was stopped. Use /swarm <task> to start a new one.");
-  if (!ctx.isProjectTrusted?.()) throw new Error("Swarm resume requires the original trusted project. Check /trust.");
+/** Called synchronously after a successful journal append, never on passive restore. */
+export function remember(ctx: ExtensionContext, state: State): boolean {
   const manager = ctx.sessionManager;
   const file = manager.getSessionFile?.();
-  if (!file) throw new Error("Swarm resume requires a saved Pi session, not --no-session.");
+  if (!file || !ctx.isProjectTrusted?.()) return false;
+  const frame = manager.getLeafEntry?.() ?? manager.getBranch().at(-1);
+  const previous = heads.get(manager);
+  if (!frame || !isFrame(frame) || frame.id === previous?.entry) return false;
+  if (frame.data?.id !== state.id) throw new Error("Wrong swarm journal; resume disabled.");
+  const head = advance(frame.data.goal === undefined ? previous : undefined, frame);
+  heads.set(manager, head);
+  const current = origin(ctx, file);
+  if (!current) return false;
+  if (head.origin && head.origin !== current) throw new Error("Swarm session or project replaced; resume disabled.");
+  head.origin = current;
+  writeReceipt(receipt(file, true), hash([current, head.digest]));
+  return true;
+}
+
+export type Reconnect = "resume" | "recover";
+
+// Pi assigns the new entry ID during append. Until then, bind the verified stopped head
+// to one exact parent + recovery delta. The same atomic file covers either side of a crash.
+function intent(current: string, stopped: Head, change: string) {
+  return change + hash([current, stopped.digest, change]);
+}
+
+/** Check the actual current branch again at opt-in, not just the cached UI state. */
+export function verifyResume(ctx: ExtensionContext, state: State, action: Reconnect = "resume") {
+  if (action === "resume" && state.stopped) throw new Error("This swarm was stopped. Use /swarm recover in the original saved session.");
+  if (action === "recover" && state.stopped !== true) throw new Error("This swarm was not stopped. Use /swarm resume instead.");
+  if (!ctx.isProjectTrusted?.()) throw new Error("Reconnecting requires the original trusted project. Check /trust.");
+  const manager = ctx.sessionManager;
+  const file = manager.getSessionFile?.();
+  if (!file) throw new Error("Reconnecting requires a saved Pi session, not --no-session.");
+  let finalize: (() => void) | undefined;
   try {
     const current = origin(ctx, file);
     if (!current) throw new Error("Missing session file.");
@@ -123,14 +137,39 @@ export function verifyResume(ctx: ExtensionContext, state: State): void {
     // Ordinary Pi messages may follow the checkpoint, but not a rewind or split.
     const tail = entries.slice(last);
     if (last < 0 || tail.some((e, i) => e.id !== branch.at(i - tail.length)?.id)) throw new Error("Branch changed.");
-    let head: Head | undefined;
+    let head: Head | undefined, previous: Head | undefined;
     for (const frame of branch) {
-      if (isFrame(frame) && frame.data?.id === state.id) head = advance(head, frame);
+      if (!isFrame(frame) || frame.data?.id !== state.id) continue;
+      previous = head;
+      head = advance(head, frame);
     }
-    if (!head || readFileSync(receipt(file, false), "utf8") !== hash([current, head.digest]) ||
-        !isDeepStrictEqual(restoreBoard(ctx), state)) throw new Error("Snapshot changed.");
-    heads.set(manager, { ...head, origin: current });
+    if (!head || !isDeepStrictEqual(restoreBoard(ctx), state)) throw new Error("Snapshot changed.");
+    const path = receipt(file, false);
+    const proof = readFileSync(path, "utf8");
+    const normal = hash([current, head.digest]);
+    const staged = state.stopped && proof.length === 128 && proof === intent(current, head, proof.slice(0, 64));
+    if (proof !== normal && !staged) {
+      // Only the staged reversal can finish a partial commit. Include Pi's actual ID in the normal receipt.
+      const frame = entries[last];
+      if (!previous || state.stopped !== false || !isFrame(frame) || frame.id !== head.entry ||
+          frame.parentId !== entries[last - 1]?.id || proof !== intent(current, previous, hash([frame.parentId, frame.data]))) {
+        throw new Error("Receipt mismatch.");
+      }
+      finalize = () => writeReceipt(path, normal);
+    }
+    const verified = { ...head, origin: current };
+    heads.set(manager, verified);
+    if (action === "recover") {
+      const parent = branch.at(-1)!.id;
+      return (data: unknown) => {
+        if (!ctx.isProjectTrusted() || manager.getSessionFile() !== file || manager.getLeafId() !== parent || origin(ctx, file) !== current ||
+            readFileSync(receipt(file, false), "utf8") !== proof) throw new Error("Swarm changed before recovery.");
+        writeReceipt(path, intent(current, verified, hash([parent, data])));
+      };
+    }
   } catch (cause) {
     throw new Error("Cannot verify this swarm. Open the latest branch of the original saved Pi session in its original project, or use /swarm <task>.", { cause });
   }
+  // Surface write failures as storage errors, not invalid proof. The staged file remains retryable.
+  finalize?.();
 }

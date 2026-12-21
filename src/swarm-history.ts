@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { Channel, Member, Post, State } from "./types.ts";
 
@@ -55,17 +56,19 @@ function header(state: State) {
 export function journal(pi: ExtensionAPI, restored?: State) {
   let offset = restored?.posts.length ?? 0;
   let lastHeader = restored && header(restored);
+  let wasStopped = restored?.stopped;
   let previous = restored?.pendingPosts && queues(restored.pendingPosts);
   const members = new Map(restored?.members.map(m => [m.name, JSON.stringify(m)]));
   const channels = new Map(restored?.channels?.map(c => [c.name, JSON.stringify(c)]));
   const cursors = new Map(Object.entries(restored?.cursors ?? {}));
-  return (state: State) => {
+  return (state: State, stageRecovery?: (data: unknown) => void) => {
     const { id, goal, title, done, stopped, posts, pendingPosts } = state;
     // Delivery can finish without a new post, cursor movement or a member state change.
     const next = pendingPosts && queues(pendingPosts);
     const pendingDelta = previous && next && diff(previous, next);
     const current = header(state);
-    const changed = state.members.filter(m => members.get(m.name) !== JSON.stringify(m));
+    // A raw 'working' frame restores differently when stopped. Pin the actual roster across that boundary.
+    const changed = stopped !== wasStopped ? state.members : state.members.filter(m => members.get(m.name) !== JSON.stringify(m));
     const updates = state.channels?.filter(c => channels.get(c.name) !== JSON.stringify(c));
     const moved = Object.entries(state.cursors ?? {}).filter(([name, n]) => cursors.get(name) !== n);
     if (!changed.length && !updates?.length && !moved.length && offset === posts.length && lastHeader === current &&
@@ -74,10 +77,13 @@ export function journal(pi: ExtensionAPI, restored?: State) {
       id, title, done, stopped, cursors: Object.fromEntries(moved), offset, members: changed, channels: updates, posts: posts.slice(offset),
       ...(pendingDelta ? { pendingDelta } : { pendingPosts }),
       ...(lastHeader === undefined ? { goal } : {}),
+      ...(stageRecovery ? { recovery: randomUUID() } : {}),
     };
+    stageRecovery?.(entry);
     pi.appendEntry(journalTag, structuredClone(entry));
     offset = posts.length;
     lastHeader = current;
+    wasStopped = stopped;
     previous = next;
     for (const member of changed) members.set(member.name, JSON.stringify(member));
     for (const channel of updates ?? []) channels.set(channel.name, JSON.stringify(channel));

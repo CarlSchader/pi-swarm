@@ -1,11 +1,16 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate } from "node:timers/promises";
-import test from "node:test";
-import { SessionManager, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, type ExtensionToolContext, type ToolDefinition } from "@earendil-works/pi-coding-agent";
+import test, { type TestContext } from "node:test";
+import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai";
+import {
+  createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager,
+  type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, type ExtensionToolContext, type ToolDefinition,
+} from "@earendil-works/pi-coding-agent";
 import extension from "../src/index.ts";
+import { remember } from "../src/resume.ts";
 import { journal, restoreBoard } from "../src/swarm-history.ts";
 import { Swarm } from "../src/engine.ts";
 import type { Hooks, State } from "../src/types.ts";
@@ -39,6 +44,7 @@ function harness(mode = "tui", existing: string[] = [], cwd = process.cwd()) {
   const views: Source[] = [];
   const h = {
     mode, model, idle: true, aborted: false, pending: 0, answered: 0, dismissed: 0, disposed: 0, closed: 0,
+    signal: undefined as AbortSignal | undefined, disposing: undefined as Promise<void> | undefined,
     captures: 0, policy: () => ({ args: [], tag: "startup" }), policyError: false,
     loadout: ["read", "edit", "Agent", "misc"],
     available: [model, alternate, { provider: "local", id: "excluded" }],
@@ -50,6 +56,7 @@ function harness(mode = "tui", existing: string[] = [], cwd = process.cwd()) {
     waitForIdle: () => h.idle ? Promise.resolve() : new Promise<void>(resolve => idle.push(resolve)),
     abort() { h.aborted = true; h.idle = true; },
     ui: { notify(text: string) { notices.push(text); } },
+    get signal() { return h.signal; },
     get model() { return h.model; },
     get scopedModels() { return h.scoped.map(model => ({ model })); },
     modelRegistry: { getAvailable: () => h.available },
@@ -86,7 +93,7 @@ function harness(mode = "tui", existing: string[] = [], cwd = process.cwd()) {
       async answer() { h.answered++; h.pending--; }
       transcript(name: string) { return [`${name} transcript`]; }
       async remove(name: string) { removed.push(name); }
-      async dispose() { h.disposed++; }
+      async dispose() { h.disposed++; await h.disposing; }
     },
     SwarmUI: class {
       constructor(_ctx: ExtensionContext, source: Source) { views.push(source); }
@@ -97,7 +104,10 @@ function harness(mode = "tui", existing: string[] = [], cwd = process.cwd()) {
     },
   });
   const event = async (name: string, data: object = {}) => {
-    if (name === "agent_settled") h.idle = true;
+    if (name === "agent_settled") {
+      h.signal = undefined;
+      h.idle = true;
+    }
     const result = await events.get(name)?.(data, ctx);
     if (name === "agent_settled") for (const resolve of idle.splice(0)) resolve();
     return result;
@@ -136,8 +146,15 @@ test("only an explicit task or verified resume opts in; the existing /agents com
   const command = x.commands.get("swarm")!;
   assert.match(command.description!, /quota heavy/i);
   assert.deepEqual(await command.getArgumentCompletions!("b"), [{ value: "board", label: "board" }]);
+  assert.deepEqual(await command.getArgumentCompletions!("rec"), [{ value: "recover", label: "recover" }]);
   await x.command("");
-  assert.match(x.notices[0], /\/swarm <task>/);
+  assert.match(x.notices[0], /\/swarm <task>.*\/swarm recover/);
+  for (const args of ["recover team", "recover\n--force", "Recover"]) {
+    await x.command(args);
+    assert.match(x.notices.at(-1)!, /Usage: \/swarm recover/);
+  }
+  await x.command("recover");
+  assert.match(x.notices.at(-1)!, /No saved swarm/);
   await x.command("board");
   await x.command("agents");
   await x.command("resume");
@@ -310,6 +327,156 @@ test("mentions continue at turn boundaries and wake parked Pi without steering",
   assert.equal(x.messages.length, 1);
   assert.match(JSON.stringify((await x.call("read_board", { after: 0 })).content), /verified/);
   assert.match(JSON.stringify((await x.manage("status")).content), /qa/);
+});
+
+test("TUI interruption leaves the same team connected for late results, DMs and follow-ups", async t => {
+  const x = harness();
+  t.after(async () => { await x.event("session_shutdown"); });
+  let finish!: (text: string) => void;
+  x.h.run = () => new Promise(resolve => { finish = resolve; });
+  await x.command("check");
+  await x.event("agent_start");
+  await x.add("qa");
+  await setImmediate();
+  const state = x.state();
+  const view = x.views[0];
+  const lead = state.members.find(m => m.role === "coordinator")!;
+  const [worker, , signal] = x.runs[0];
+  assert.equal(lead.state, "working");
+  await x.event("agent_settled", { aborted: true });
+  assert.equal(lead.state, "waiting");
+  assert.equal(worker.state, "working");
+  assert.ok(!signal.aborted && !state.stopped && !state.done);
+  assert.equal(view.connected?.(), true);
+  assert.equal(x.h.disposed + x.h.closed, 0);
+  assert.match(x.notices.at(-1)!, /still connected.*workers may continue.*\/swarm stop/i);
+  assert.ok(await x.event("tool_call", { toolName: "edit" }));
+  assert.equal(x.messages.length, 1);
+  assert.equal(x.wakes.length, 0);
+
+  assert.deepEqual(await x.input("@qa private follow-up"), { action: "handled" });
+  x.h.run = async () => undefined;
+  finish("late result");
+  await setImmediate();
+  assert.equal(x.runs[1][0], worker);
+  assert.match(x.runs[1][1], /private follow-up/);
+  assert.equal(x.wakes.length, 1);
+  assert.match(String(x.wakes[0][0].content), /late result/);
+  assert.deepEqual(x.wakes[0][1], { triggerTurn: true });
+  await x.event("agent_start");
+  // The cancelled turn no longer owes a reply. Only the queued follow-up should restart Pi.
+  assert.equal((await x.call("swarm_wait")).terminate, true);
+  await x.command("check again");
+  assert.equal(x.messages.length, 1);
+  await x.event("agent_settled", { aborted: true });
+  await setImmediate();
+  assert.equal(x.messages[1][0].content, "/swarm check again");
+  assert.deepEqual(x.messages[1][1], { triggerTurn: true });
+  assert.equal(x.state(), state);
+  assert.equal(x.pools.length, 1);
+  await x.command("stop");
+  assert.ok(state.stopped && !view.connected?.());
+});
+
+test("pending and mid-interrupt reports wake the TUI coordinator exactly once after idle", async t => {
+  const x = harness();
+  t.after(async () => { await x.event("session_shutdown"); });
+  await x.command("check");
+  await x.event("agent_start");
+  await x.add("qa");
+  await setImmediate();
+  const tools = x.runs[0][3];
+  tools.post("@coordinator before Esc");
+  await setImmediate();
+  x.h.signal = AbortSignal.abort();
+  tools.post("@coordinator during Esc");
+  await setImmediate();
+  const boundary = { entries: [], outcome: "completed" };
+  assert.equal(await x.event("turn_end", boundary), undefined);
+  assert.equal(x.wakes.length, 0);
+  await x.event("agent_settled", { aborted: true });
+  assert.equal(x.wakes.length, 0);
+  tools.post("@coordinator after Esc");
+  await setImmediate();
+  assert.equal(x.wakes.length, 1);
+  assert.deepEqual(String(x.wakes[0][0].content).match(/\w+ Esc/g), ["before Esc", "during Esc", "after Esc"]);
+  assert.deepEqual(x.wakes[0][1], { triggerTurn: true });
+  await x.event("agent_start");
+  assert.equal(await x.event("turn_end", boundary), undefined);
+  await x.event("agent_settled", { aborted: false });
+  assert.equal(x.wakes.length, 1);
+  assert.equal(x.messages.length, 1);
+});
+
+test("TUI interruption alone neither triggers a stall wake nor unlocks a final report", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const x = harness();
+  t.after(async () => { await x.event("session_shutdown"); });
+  await x.command("check");
+  await x.event("agent_start");
+  await x.add("qa");
+  await setImmediate();
+  await x.event("agent_settled", { aborted: true });
+  t.mock.timers.tick(240_000);
+  await setImmediate();
+  assert.equal(x.wakes.length, 0);
+  assert.equal(x.messages.length, 1);
+
+  await x.command("wrap up");
+  await x.event("agent_start");
+  await x.manage("finish", { summary: "Checked" });
+  await x.event("agent_settled", { aborted: true });
+  assert.ok(x.state().done && !x.state().stopped);
+  await assert.rejects(x.call("read_board"), /Report results only/);
+  assert.equal(x.messages.length, 2);
+  assert.equal(x.wakes.length, 0);
+  await x.command("verify again");
+  await setImmediate();
+  await x.manage("status");
+});
+
+test("Pi TUI can abort then navigate the tree before a queued swarm follow-up starts", { timeout: 10_000 }, async t => {
+  const cwd = mkdtempSync(join(tmpdir(), "pi-swarm-tree-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const faux = fauxProvider({ api: "offline", models: [{ id: "lead" }] });
+  let started!: () => void;
+  const streaming = new Promise<void>(resolve => { started = resolve; });
+  faux.setResponses([async (_ctx, options) => {
+    started();
+    await new Promise<void>(resolve => options!.signal!.addEventListener("abort", () => resolve(), { once: true }));
+    return fauxAssistantMessage("aborted");
+  }, fauxAssistantMessage("unexpected follow-up")]);
+  const settingsManager = SettingsManager.inMemory();
+  const resourceLoader = new DefaultResourceLoader({
+    cwd, agentDir: cwd, settingsManager, noExtensions: true, noSkills: true, noContextFiles: true,
+    extensionFactories: [pi => { pi.registerProvider(faux.provider); extension(pi); }],
+  });
+  await resourceLoader.reload();
+  const sessionManager = SessionManager.inMemory(cwd);
+  const target = sessionManager.appendCustomEntry("before-swarm", {});
+  const { session } = await createAgentSession({
+    cwd, agentDir: cwd, model: faux.getModel(), settingsManager, resourceLoader, sessionManager,
+  });
+  t.after(() => session.dispose());
+  const unused = async () => assert.fail("Unexpected session action");
+  await session.bindExtensions({
+    mode: "tui", uiContext: session.extensionRunner.getUIContext(),
+    commandContextActions: {
+      waitForIdle: () => session.waitForIdle(), // The SDK default is a no-op, unlike the TUI.
+      newSession: unused, fork: unused, navigateTree: unused, switchSession: unused, reload: unused,
+    },
+  });
+  await session.modelRuntime.setRuntimeApiKey("faux", "unused");
+  await session.prompt("/swarm check");
+  assert.ok(session.isStreaming);
+  await streaming;
+  await session.prompt("/swarm queued follow-up");
+  await session.abort();
+  assert.equal((await session.navigateTree(target)).cancelled, false);
+  await setImmediate();
+  assert.equal(faux.state.callCount, 1);
+  assert.ok(!session.getActiveToolNames().includes("swarm"));
+  assert.ok(sessionManager.getEntries().some(e => e.type === "custom" && (e.data as State)?.stopped));
 });
 
 test("stop can cancel startup and discards only unsent coordinator reports", async () => {
@@ -649,7 +816,7 @@ test("coordinator forwards board selectors, channels and wait options", async t 
   assert.deepEqual(x.state().members.find(m => m.name === "coordinator")?.wait, { since: 2, mentions_only: false });
 });
 
-test("stop on a verified passive board revokes resume without touching ordinary Pi", async t => {
+function savedHarness(t: TestContext, mode = "tui") {
   const cwd = mkdtempSync(join(tmpdir(), "pi-swarm-passive-"));
   const original = process.env.PI_CODING_AGENT_DIR;
   process.env.PI_CODING_AGENT_DIR = join(cwd, "agent");
@@ -658,11 +825,16 @@ test("stop on a verified passive board revokes resume without touching ordinary 
     else process.env.PI_CODING_AGENT_DIR = original;
     rmSync(cwd, { recursive: true, force: true });
   });
-  const x = harness("tui", [], cwd);
+  const x = harness(mode, [], cwd);
   const manager = SessionManager.create(cwd, join(cwd, "sessions"));
   manager.appendMessage({ role: "user", content: "hello", timestamp: Date.now() });
   Object.assign(x.ctx, { sessionManager: manager, isProjectTrusted: () => true });
   x.pi.appendEntry = (type, data) => manager.appendCustomEntry(type, data);
+  return { ...x, manager };
+}
+
+test("stop on a verified passive board revokes resume without touching ordinary Pi", async t => {
+  const x = savedHarness(t);
   await x.command("original");
   await x.add("author");
   await setImmediate();
@@ -682,28 +854,216 @@ test("stop on a verified passive board revokes resume without touching ordinary 
   await x.event("session_tree");
   x.h.idle = true;
   await x.command("resume");
-  assert.match(x.notices.at(-1)!, /stopped/i);
+  assert.match(x.notices.at(-1)!, /^This swarm was stopped.*\/swarm recover/);
   assert.deepEqual(x.state().posts, posts);
   assert.equal(x.pools.length, 1);
 });
 
-test("stop, abort, tree and shutdown abort outstanding work and invalidate old callbacks", async () => {
-  for (const operation of ["stop", "abort", "tree", "shutdown"]) {
+test("recover after a passive stop keeps the team and permissions but cancels pending assignments", async t => {
+  const x = savedHarness(t);
+  await x.command("original");
+  await x.manage("channel", { op: "create", channel: "docs" });
+  await x.add("author", { channels: ["docs"], workspace: "branch", readOnly: true });
+  await setImmediate();
+  x.h.run = async (_member, _prompt, signal, tools) => {
+    tools.wait!({ mentions_only: false });
+    return new Promise(resolve => signal.addEventListener("abort", () => resolve(undefined)));
+  };
+  await x.runs[0][3].manage!({ action: "add", name: "qa", role: "verifier", brief: "Proofread", fork: "author" });
+  await setImmediate();
+  await x.manage("kill", { target: "author" });
+  await x.call("post_message", { text: "@qa cancelled work" });
+  await x.manage("finish", { summary: "park" });
+  await x.event("agent_settled", { aborted: false });
+  await x.event("session_shutdown");
+  await x.event("session_start");
+  await x.command("recover");
+  assert.match(x.notices.at(-1)!, /not stopped.*\/swarm resume/);
+  await x.command("stop");
+  const stopped = x.state();
+  assert.deepEqual(stopped.pendingPosts, { qa: [2, 3] });
+  const qa = stopped.members.at(-1)!;
+  assert.ok(qa.state === "paused" && qa.wait && qa.error && qa.readOnly && qa.workspace === "branch");
+  x.h.idle = false;
+  await x.command("recover");
+  assert.match(x.notices.at(-1)!, /Wait for Pi/);
+  assert.equal(x.pools.length, 1);
+  x.h.idle = true;
+  x.h.loadout = ["read"];
+  await x.command("recover");
+  assert.match(x.notices.at(-1)!, /Swarm recovered/);
+  assert.ok(stopped.stopped && x.views.at(-1)!.connected?.());
+  assert.equal(x.pools[1].id, stopped.id);
+  assert.deepEqual(x.pools[1].tools, ["read"]);
+  const live = x.state();
+  assert.deepEqual(live.posts, stopped.posts);
+  assert.deepEqual(live.channels, stopped.channels);
+  assert.deepEqual(live.pendingPosts, {});
+  assert.equal(live.members[0].progress, undefined);
+  assert.equal(live.members[2].state, "killed");
+  const expected = { ...qa, state: "waiting" };
+  delete expected.wait;
+  delete expected.error;
+  assert.deepEqual(live.members.at(-1), expected);
+  assert.deepEqual(restoreBoard(x.ctx), live);
+  await x.command("recover");
+  assert.match(x.notices.at(-1)!, /Already connected/);
+  assert.equal(x.pools.length, 2);
+  x.h.run = async () => undefined;
+  await x.input("@author blocked");
+  await x.input("@qa fresh DM");
+  await setImmediate();
+  assert.equal(x.runs.length, 3);
+  assert.match(x.runs[2][1], /fresh DM/);
+  assert.equal(x.wakes.length, 0);
+  assert.equal(x.messages.length, 1);
+  await x.event("session_shutdown");
+});
+
+test("recovery cannot overlap stop or report success without saving the continuation and receipt", async t => {
+  const x = savedHarness(t, "rpc");
+  await x.command("original");
+  await x.event("agent_settled", { aborted: false });
+  let release!: () => void;
+  x.h.disposing = new Promise(resolve => { release = resolve; });
+  const stopping = x.command("stop");
+  assert.equal(x.h.disposed, 1);
+  await x.command("recover");
+  assert.match(x.notices.at(-1)!, /finish disconnecting/);
+  assert.equal(x.pools.length, 1);
+  release();
+  await stopping;
+  const before = x.manager.getLeafId();
+  const append = x.pi.appendEntry;
+  for (const fail of [() => { throw new Error("disk full"); }, () => {}]) {
+    x.pi.appendEntry = fail;
+    await x.command("recover");
+    assert.match(x.notices.at(-1)!, /disk full|Could not save/);
+    assert.equal(x.manager.getLeafId(), before);
+    assert.ok(restoreBoard(x.ctx)!.stopped && !x.h.loadout.includes("swarm"));
+    assert.equal(x.h.disposed, x.pools.length);
+    await assert.rejects(x.manage("status"), /No active/);
+  }
+  x.pi.appendEntry = append;
+  await x.command("recover");
+  assert.match(x.notices.at(-1)!, /Swarm recovered/);
+  assert.equal(restoreBoard(x.ctx)!.stopped, false);
+  assert.equal(x.messages.length, 1);
+  await x.event("session_shutdown");
+});
+
+test("receipt EACCES before or after append can be retried after a session reload", {
+  skip: process.platform === "win32" || process.getuid?.() === 0,
+}, async t => {
+  const x = savedHarness(t);
+  await x.command("original");
+  await x.event("agent_settled", { aborted: false });
+  await x.command("stop");
+  const file = x.manager.getSessionFile()!;
+  const dir = join(process.env.PI_CODING_AGENT_DIR!, "swarm");
+  const receipt = join(dir, readdirSync(dir)[0]);
+  const before = readFileSync(file);
+  const original = readFileSync(receipt);
+  const reload = async () => {
+    await x.event("session_shutdown");
+    const manager = SessionManager.open(file);
+    Object.assign(x.ctx, { sessionManager: manager });
+    x.pi.appendEntry = (type, data) => manager.appendCustomEntry(type, data);
+    await x.event("session_start");
+  };
+  for (const failAfterAppend of [false, true]) {
+    const append = x.pi.appendEntry;
+    try {
+      if (failAfterAppend) x.pi.appendEntry = (tag, data) => { append(tag, data); chmodSync(dir, 0o500); };
+      else chmodSync(dir, 0o500);
+      await x.command("recover");
+      assert.match(x.notices.at(-1)!, /Could not save.*EACCES.*Reload/s);
+      assert.ok(!x.views.at(-1)!.connected?.() && !x.h.loadout.includes("swarm"));
+    } finally { chmodSync(dir, 0o700); }
+    if (!failAfterAppend) {
+      assert.deepEqual(readFileSync(file), before);
+      assert.deepEqual(readFileSync(receipt), original);
+    }
+    await reload();
+    assert.equal(x.state().stopped, !failAfterAppend);
+  }
+  const after = readFileSync(file);
+  for (let i = 0; i < 2; i++) {
+    await x.command("resume");
+    assert.match(x.notices.at(-1)!, /Swarm reconnected/);
+    assert.equal(readFileSync(receipt).length, 64);
+    assert.deepEqual(readFileSync(file), after);
+    await reload();
+  }
+  assert.equal(x.messages.length, 1);
+});
+
+test("recover rejects an untrusted or invalid stopped roster before activating tools or workers", async t => {
+  const x = savedHarness(t);
+  const state = Swarm.initial("saved", "local/primary");
+  state.stopped = state.done = true;
+  state.members.push({ name: "parent", role: "worker", brief: "read", state: "waiting", model: "local/primary", readOnly: true },
+    { name: "child", role: "worker", brief: "edit", state: "paused", model: "local/primary", owner: "parent" });
+  journal(x.pi)(state);
+  assert.ok(remember(x.ctx, state));
+  const before = x.manager.getLeafId();
+  await x.event("session_start");
+  for (const trusted of [false, true]) {
+    x.ctx.isProjectTrusted = () => trusted;
+    await x.command("recover");
+    assert.match(x.notices.at(-1)!, trusted ? /permissions/ : /trusted project/);
+    assert.equal(x.manager.getLeafId(), before);
+    assert.ok(x.state().stopped && !x.views.at(-1)!.connected?.() && !x.h.loadout.includes("swarm"));
+    assert.equal(x.pools.length + x.messages.length + x.wakes.length, 0);
+  }
+});
+
+test("non-TUI abort still stops workers and discards pending reports", async () => {
+  for (const mode of ["rpc", "print", "json"]) {
+    const x = harness(mode);
+    await x.event("session_start");
+    const running = x.command("long job");
+    await x.event("agent_start");
+    x.h.run = async (_member, _prompt, signal) => new Promise(resolve => {
+      signal.addEventListener("abort", () => resolve(undefined), { once: true });
+    });
+    await x.add("running");
+    await setImmediate();
+    const [, , signal, tools] = x.runs[0];
+    tools.post("@coordinator pending");
+    await setImmediate();
+    await x.event("agent_settled", { aborted: true });
+    await running;
+    assert.ok(signal.aborted && restoreBoard(x.ctx)?.stopped, mode);
+    assert.equal(x.h.disposed, 1);
+    assert.ok(!x.h.loadout.includes("swarm"));
+    assert.equal(x.wakes.length, 0);
+    assert.deepEqual(x.notices, []);
+  }
+});
+
+test("stop, cancel, tree and shutdown abort outstanding work and invalidate old callbacks", async () => {
+  for (const operation of ["stop", "cancel", "tree", "shutdown"]) {
     const x = harness();
     x.h.run = async (_member, _prompt, signal) => new Promise(resolve => {
       signal.addEventListener("abort", () => resolve(undefined), { once: true });
     });
     await x.command("long job");
+    await x.event("agent_start");
     await x.add("running");
     await setImmediate();
-    const [, , signal] = x.runs[0];
+    const [, , signal, tools] = x.runs[0];
     const source = x.views[0];
-    x.h.idle = false;
-    if (operation === "stop") {
-      await x.command("stop");
+    if (operation === "stop" || operation === "cancel") {
+      tools.post("@coordinator pending");
+      await setImmediate();
+      await x.command(operation);
       assert.ok(x.h.aborted);
-    } else if (operation === "abort") await x.event("agent_settled", { aborted: true });
-    else await x.event(`session_${operation}`);
+      await x.event("agent_settled", { aborted: true });
+      assert.ok(x.state().stopped);
+      assert.equal(x.wakes.length, 0);
+      assert.deepEqual(x.notices, ["Swarm stopped."]);
+    } else await x.event(`session_${operation}`);
     assert.ok(signal.aborted, operation);
     assert.equal(x.h.disposed, 1);
     assert.throws(() => source.direct("running", "late"), /no longer active/);

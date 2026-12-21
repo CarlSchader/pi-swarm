@@ -197,6 +197,79 @@ test("soft-done recovery pauses interrupted workers for model retry or a private
   assert.equal(restoreBoard(context(SessionManager.open(file)))!.members.at(-1)!.state, "waiting");
 });
 
+test("recover journals a waiting roster even when an old stopped frame masked in-flight work", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { file, state, append } = fixture(t);
+  state.members.push({ name: "busy", role: "worker", state: "working", model: "local/test", brief: "Interrupted" });
+  state.members[0].progress = "stopped";
+  state.posts.push({ id: 2, time: 2, from: "coordinator", text: "@api cancelled", to: ["api"] },
+    { id: 3, time: 3, from: "coordinator", text: "stale context", to: [] });
+  state.pendingPosts!.api = [2];
+  state.stopped = true;
+  append();
+
+  const manager = SessionManager.open(file);
+  const ctx = context(manager);
+  const saved = restoreBoard(ctx)!;
+  assert.equal(saved.members.at(-1)!.state, "waiting");
+  const stage = verifyResume(ctx, saved, "recover");
+  assert.ok(stage);
+  const save = writer(manager, saved);
+  const prompts: string[] = [], wakes: string[] = [];
+  const swarm = new Swarm(saved, {
+    async run(_m, prompt) { prompts.push(prompt); return undefined; },
+    wake(text) { wakes.push(text); }, changed() {}, notify() {},
+  });
+  t.after(() => swarm.dispose());
+  swarm.recover();
+  assert.equal(saved.members[0].progress, undefined);
+  assert.equal(saved.members.find(m => m.name === "api")!.wait, undefined);
+  assert.deepEqual(saved.posts, state.posts);
+  assert.deepEqual(saved.pendingPosts, {});
+  assert.ok(save(saved, stage)); // Simulate interruption between the journal append and final receipt.
+  const entry = manager.getLeafEntry();
+  assert.ok(entry?.type === "custom");
+  const delta = entry.data as State & { offset: number; pendingDelta: object };
+  assert.equal(delta.goal, undefined);
+  assert.equal(delta.offset, 3);
+  assert.deepEqual(delta.posts, []);
+  assert.deepEqual(delta.pendingDelta, { coordinator: null, api: null });
+  assert.equal(delta.stopped, false);
+  assert.equal(delta.done, false);
+
+  // A staged receipt only authorizes this one delta, not an edit or a subsequent valid frame.
+  const interrupted = readFileSync(file);
+  assert.throws(() => verifyResume(context(manager, false), saved), /trusted project/);
+  const tampered = SessionManager.open(file);
+  const frame = tampered.getLeafEntry();
+  assert.ok(frame?.type === "custom");
+  (frame.data as State).members.at(-1)!.brief = "changed";
+  const altered = context(tampered);
+  assert.throws(() => verifyResume(altered, restoreBoard(altered)!), /Cannot verify/);
+  const extra = structuredClone(saved);
+  extra.title = "another frame";
+  save(extra);
+  assert.throws(() => verifyResume(ctx, extra), /Cannot verify/);
+  writeFileSync(file, interrupted);
+  const next = context(SessionManager.open(file));
+  assert.deepEqual(restoreBoard(next), saved);
+  verifyResume(next, saved);
+
+  t.mock.timers.tick(240_000);
+  await setImmediate();
+  assert.deepEqual([prompts, wakes], [[], []]);
+  swarm.direct("api", "fresh DM");
+  await setImmediate();
+  swarm.board("api").wait!({ since: 0, mentions_only: false });
+  swarm.board("api").post("@coordinator fresh report");
+  await setImmediate();
+  assert.equal(prompts.length, 1);
+  assert.match(prompts[0], /fresh DM/);
+  assert.equal(wakes.length, 1);
+  assert.match(wakes[0], /fresh report/);
+  assert.doesNotMatch([...prompts, ...wakes].join(""), /cancelled|stale context|tested/);
+});
+
 test("trusted RPC reloads can continue repeatedly without keeping a State instance or creating UI", t => {
   const { manager, file } = fixture(t);
   for (const reload of [false, false, true]) {
@@ -233,6 +306,36 @@ test("ephemeral, untrusted, imported and older sessions never acquire trust from
   assert.throws(() => verifyResume(context(original, false), passive), /trusted project/);
   assert.throws(() => verifyResume(context(original), passive), /original saved Pi session/);
   assert.ok(!existsSync(agent));
+});
+
+test("recovery needs a hard stop and the current proof for the original trusted session and branch", t => {
+  const { ctx, manager, state, append, cwd, sessions, file, receiptDir } = fixture(t);
+  assert.throws(() => verifyResume(ctx, state, "recover"), /not stopped.*\/swarm resume/);
+  state.stopped = true;
+  append();
+  const recover = (session: SessionManager) => verifyResume(context(session), state, "recover");
+  const stop = manager.getLeafId()!;
+  assert.throws(() => verifyResume(ctx, state), /stopped.*\/swarm recover/);
+  assert.throws(() => verifyResume(context(manager, false), state, "recover"), /trusted project/);
+  assert.throws(() => recover(SessionManager.inMemory(cwd)), /saved Pi session/);
+  const copy = join(sessions, "import.jsonl");
+  copyFileSync(file, copy);
+  for (const other of [SessionManager.open(copy), SessionManager.forkFrom(file, cwd, sessions)]) {
+    assert.deepEqual(restoreBoard(context(other)), state);
+    assert.throws(() => recover(other), /Cannot verify/);
+  }
+  manager.appendMessage({ role: "user", content: "ordinary chat", timestamp: 2 });
+  recover(manager);
+  manager.branch(stop); // Same stopped snapshot and receipt; not the latest branch.
+  assert.throws(() => recover(manager), /Cannot verify/);
+  const latest = SessionManager.open(file);
+  recover(latest);
+  const receipt = join(receiptDir, readdirSync(receiptDir)[0]);
+  writeFileSync(receipt, "invalid");
+  assert.throws(() => recover(latest), /Cannot verify/);
+  unlinkSync(receipt);
+  assert.throws(() => recover(latest), /Cannot verify/);
+  assert.ok(!existsSync(receipt));
 });
 
 test("copies, forks, replaced files, changed session IDs and different projects cannot reconnect", t => {
