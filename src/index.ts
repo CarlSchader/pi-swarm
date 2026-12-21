@@ -11,6 +11,7 @@ import { SwarmUI } from "./ui.ts";
 import { capturePolicy, Workers } from "./workers.ts";
 
 const help = "/swarm <task> starts or steers a team in this chat (Preview & Quota Heavy). Each worker uses your quota. " +
+  "In the TUI, Esc interrupts only the coordinator turn; workers may continue. " +
   "After [done], chat continues with the same team until /swarm stop. /swarm resume reconnects a saved board. " +
   "/swarm board (Alt+S) · /swarm agents · /swarm answer (Alt+J) · @name message privately";
 const headlessHelp = "/swarm <task> runs a team of named agents (Preview & Quota Heavy). Each worker uses your quota.";
@@ -403,9 +404,14 @@ export default function swarmExtension(pi: ExtensionAPI, runtime: Runtime = { ca
     void active?.inbox.settled();
     active?.swarm.coordinator(true);
   });
-  pi.on("agent_settled", async event => {
+  pi.on("agent_settled", async (event, ctx) => {
     if (!active) return;
-    if (event.aborted) return stop("Swarm cancelled.");
+    if (event.aborted) {
+      if (ctx.mode !== "tui") return stop("Swarm cancelled.");
+      active.owesReply = false;
+      active.swarm.interruptCoordinator();
+      return ctx.ui.notify("Coordinator turn interrupted. Swarm still connected; workers may continue. Use /swarm stop to end it.");
+    }
     active.swarm.coordinator(false);
     const { state } = active.swarm;
     if (active.headless && state.done && !working(state) && !active.inbox.pending()) await disconnect();

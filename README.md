@@ -54,7 +54,8 @@ Check whether the API also handles empty requests. Reuse the same workers.
 - **Roster:** `/swarm agents` or `/agents` if unclaimed.
 - **Direct messages:** During a swarm, start with an exact worker or verifier address followed by whitespace and text, e.g. `@api check edge cases`. If `api` also names a local file or directory, Pi warns and sends nothing. Use the board (`o`, then `m`) for the worker or `@./api` for the file. A killed member's address also warns without forwarding. Bare `@api`, paths like `@api/routes.ts`, and unknown names remain normal Pi input.
 - **Approvals/questions:** `Alt+J` or `/swarm answer` opens the next request for review. Unlike `agy`, `Ctrl+K` does not approve anything; Pi's default editor uses it to delete to the end of the line.
-- **Stop:** `/swarm stop` or `/swarm cancel` cancels outstanding work, restores normal Pi tools and leaves the board for inspection. Aborting a coordinator turn (e.g. Esc) or starting `/tree` navigation also stops the connected team so old work can't race a new conversation. These stops are permanent. Closing the board doesn't stop work or undo edits.
+- **Interrupt:** In the TUI, Esc during a coordinator response cancels just that turn. The swarm stays connected and workers may keep running and using quota. Esc doesn't retry the turn or schedule a stall nudge. A report addressed to `@coordinator` or a `/swarm <follow-up>` can still wake the coordinator, even if it was already queued.
+- **Stop:** `/swarm stop` or `/swarm cancel` cancels outstanding work, restores normal Pi tools and leaves the board for inspection. Starting `/tree` navigation or sending an RPC `abort` while the coordinator is running also stops the connected team. These stops are permanent. Closing the board doesn't stop work or undo edits.
 
 | Board key | Action |
 | --- | --- |

@@ -427,6 +427,13 @@ export class Swarm {
     this.changed();
   }
 
+  interruptCoordinator(): void {
+    // A deliberate interruption isn't a stall. New assignments can arm the monitor again.
+    this.armed = false;
+    clearTimeout(this.timer);
+    this.coordinator(false);
+  }
+
   coordinator(working: boolean): void {
     if (this.disposed || this.state.stopped) return;
     const state = working ? "working" : "waiting";

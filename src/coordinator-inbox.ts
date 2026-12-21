@@ -70,7 +70,8 @@ export function coordinatorInbox(pi: ExtensionAPI, ctx: ExtensionCommandContext,
       deliverIfIdle();
     },
     push(text: string) {
-      if (closed || state.stopped || ctx.signal?.aborted) return;
+      // The turn signal gates flush, not incoming mail. A hard stop closes the inbox before idle.
+      if (closed || state.stopped) return;
       // Engine pages are bounded at 10 KiB each. Overflow stays on the public board.
       if (pages.length < 4) pages.push(text);
       else moreAfter ??= (state.pendingPosts?.coordinator?.[0] ?? 1) - 1;
