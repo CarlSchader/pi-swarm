@@ -4,7 +4,7 @@ import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@e
 import { coordinatorInbox } from "./coordinator-inbox.ts";
 import { type Coordinator, control, instructions, modelId, plain, registerCoordinatorTools, requireModel, setSwarmTools } from "./coordinator-tools.ts";
 import { Swarm } from "./engine.ts";
-import { remember, verifyResume } from "./resume.ts";
+import { type Reconnect, remember, verifyResume } from "./resume.ts";
 import { journal, restoreBoard } from "./swarm-history.ts";
 import type { Hooks, State } from "./types.ts";
 import { SwarmUI } from "./ui.ts";
@@ -12,7 +12,8 @@ import { capturePolicy, Workers } from "./workers.ts";
 
 const help = "/swarm <task> starts or steers a team in this chat (Preview & Quota Heavy). Each worker uses your quota. " +
   "In the TUI, Esc interrupts only the coordinator turn; workers may continue. " +
-  "After [done], chat continues with the same team until /swarm stop. /swarm resume reconnects a saved board. " +
+  "After [done], chat continues with the same team until /swarm stop. In the original saved session, " +
+  "use /swarm resume after disconnecting or /swarm recover after stopping. Neither restarts work. " +
   "/swarm board (Alt+S) · /swarm agents · /swarm answer (Alt+J) · @name message privately";
 const headlessHelp = "/swarm <task> runs a team of named agents (Preview & Quota Heavy). Each worker uses your quota.";
 const core = new Set(["read", "edit", "write", "bash", "powershell", "find", "grep", "ls"]);
@@ -54,6 +55,7 @@ export default function swarmExtension(pi: ExtensionAPI, runtime: Runtime = { ca
 
   let policy: ReturnType<typeof capturePolicy> | Error = new Error("Worker policy unavailable before session start.");
   let active: Live | undefined;
+  let disposing: Promise<void> | undefined;
   let board: State | undefined;
   let ui: View | undefined;
 
@@ -122,7 +124,9 @@ export default function swarmExtension(pi: ExtensionAPI, runtime: Runtime = { ca
       previous?.swarm.dispose();
       setSwarmTools(pi, false);
     } finally {
-      await previous?.workers.dispose();
+      // RPC can issue another command while the old pool still owns the recordings.
+      if (previous) disposing = previous.workers.dispose().finally(() => { disposing = undefined; });
+      await disposing;
     }
   }
 
@@ -139,31 +143,29 @@ export default function swarmExtension(pi: ExtensionAPI, runtime: Runtime = { ca
     const cleanup = disconnect();
     const history = restoreBoard(ctx);
     show(ctx, history);
-    if (ctx.hasUI && history && !history.stopped) {
-      ctx.ui.notify("Restored a read-only swarm board. No workers restarted. Use /swarm resume in the original trusted session, or /swarm <task> for a new team.");
+    if (ctx.hasUI && history) {
+      const action = history.stopped ? "recover" : "resume";
+      ctx.ui.notify(`Restored a read-only swarm board. No workers restarted. Use /swarm ${action} in the original trusted session, or /swarm <task> for a new team.`);
     }
     await cleanup;
   }
 
-  function resumable(ctx: ExtensionContext) {
+  function verifiedBoard(ctx: ExtensionContext, action: Reconnect) {
     if (!board) throw new Error("No saved swarm on this branch. Use /swarm <task> to start one.");
-    if (board.stopped) throw new Error("This swarm was stopped. Use /swarm <task> to start a new team.");
     // Verify and record the same copy, leaving the passive view untouched if activation fails.
     const state = structuredClone(board);
-    verifyResume(ctx, state);
+    verifyResume(ctx, state, action);
     return state;
   }
 
   function recorder(ctx: ExtensionContext, restored?: State) {
     const append = journal(pi, restored);
-    return (state: State) => {
-      if (append(state)) remember(ctx, state);
-    };
+    return (state: State) => append(state) && remember(ctx, state);
   }
 
   // Revoke resume without connecting, touching any worker directory, or aborting ordinary Pi.
   function stopSaved(ctx: ExtensionContext) {
-    const state = resumable(ctx);
+    const state = verifiedBoard(ctx, "resume");
     const write = recorder(ctx, state);
     state.stopped = state.done = true;
     write(state);
@@ -180,12 +182,14 @@ export default function swarmExtension(pi: ExtensionAPI, runtime: Runtime = { ca
     pi.setActiveTools(pi.getActiveTools());
   }
 
-  function connect(ctx: ExtensionCommandContext, task?: string) {
-    if (!ctx.isIdle()) throw new Error("Wait for Pi to finish before starting or resuming a swarm.");
+  function connect(ctx: ExtensionCommandContext, request: Reconnect | { task: string }) {
+    if (disposing) throw new Error("Wait for the previous swarm to finish disconnecting.");
+    if (!ctx.isIdle()) throw new Error("Wait for Pi to finish before starting or reconnecting a swarm.");
+    const restoring = typeof request === "string";
     if (policy instanceof Error) throw policy;
     const model = requireModel(ctx, ctx.model && modelId(ctx.model));
-    const state = task === undefined ? resumable(ctx) : Swarm.initial(task, model);
-    const write = recorder(ctx, task === undefined ? state : undefined);
+    const state = restoring ? verifiedBoard(ctx, request) : Swarm.initial(request.task, model);
+    const write = recorder(ctx, restoring ? state : undefined);
     function save(state: State) {
       if (active?.workers !== workers) return;
       active.progress?.();
@@ -219,6 +223,7 @@ export default function swarmExtension(pi: ExtensionAPI, runtime: Runtime = { ca
     };
     // Validate the entire roster and delivery queues before creating any worker resources.
     const swarm = new Swarm(state, hooks);
+    if (request === "recover") swarm.recover();
     let pending = 0;
     const workers: Pool = new runtime.Workers(ctx, {
       id: state.id, tools: pi.getActiveTools().filter(name => core.has(name)), policy,
@@ -250,10 +255,12 @@ export default function swarmExtension(pi: ExtensionAPI, runtime: Runtime = { ca
     };
     active = live;
     setSwarmTools(pi, true);
-    show(ctx, swarm.state, workers);
-    save(swarm.state);
-    // A custom trigger marks Pi busy synchronously. Resume alone must never start a turn.
-    if (task !== undefined) live.inbox.task(task);
+    // Recovery must commit both the continuation and its receipt before replacing the stopped view.
+    if (request === "recover" && !write(state)) throw new Error("Could not save swarm recovery.");
+    show(ctx, state, workers);
+    if (request !== "recover") save(state);
+    // A custom trigger marks Pi busy synchronously. Reconnecting never starts a turn.
+    if (!restoring) live.inbox.task(request.task);
     return live;
   }
 
@@ -294,7 +301,7 @@ export default function swarmExtension(pi: ExtensionAPI, runtime: Runtime = { ca
   pi.registerCommand("swarm", {
     description: "Start a team of named Pi agents (Preview & Quota Heavy), or open /swarm board",
     getArgumentCompletions(prefix) {
-      const matches = ["board", "agents", "answer", "resume", "stop", "help"].filter(value => value.startsWith(prefix));
+      const matches = ["board", "agents", "answer", "resume", "recover", "stop", "help"].filter(value => value.startsWith(prefix));
       return matches.length ? matches.map(value => ({ value, label: value })) : null;
     },
     async handler(args, ctx) {
@@ -303,6 +310,7 @@ export default function swarmExtension(pi: ExtensionAPI, runtime: Runtime = { ca
       if (/^join(?:\s|$)/i.test(task)) return info(ctx, "Remote swarm join is not supported. This extension is local only.");
       if (task === "board" || task === "agents") return open(ctx, task);
       if (task === "answer") return answer(ctx);
+      if (/^recover\b/i.test(task) && task !== "recover") return info(ctx, "Usage: /swarm recover (no arguments).");
       const previous = active;
       try {
         if (task === "cancel" || task === "stop") {
@@ -313,14 +321,15 @@ export default function swarmExtension(pi: ExtensionAPI, runtime: Runtime = { ca
           else return info(ctx, "No active swarm.");
           return info(ctx, "Swarm stopped.");
         }
-        if (task === "resume") {
+        if (task === "resume" || task === "recover") {
+          if (ctx.mode !== "tui" && ctx.mode !== "rpc") return info(ctx, `Use /swarm ${task} in interactive or RPC mode.`);
           if (active) return info(ctx, "Already connected. Steer in chat or use /swarm stop.");
-          if (!ctx.hasUI) return info(ctx, "Use /swarm resume in interactive or RPC mode.");
-          connect(ctx);
+          connect(ctx, task);
+          if (task === "recover") return info(ctx, "Swarm recovered. Cancelled work was not restarted. Send fresh instructions in chat or by DM.");
           return info(ctx, "Swarm reconnected. No workers restarted. Steer in chat or use /swarm stop.");
         }
         if (active) return active.inbox.task(task);
-        const live = connect(ctx, task);
+        const live = connect(ctx, { task });
         if (live.headless) await runHeadless(ctx, live);
       } catch (error) {
         if (!previous && active) await disconnect();
@@ -328,7 +337,7 @@ export default function swarmExtension(pi: ExtensionAPI, runtime: Runtime = { ca
           console.error(plain(String(error)));
           process.exitCode = 1;
           markPrintCommand(ctx);
-        } else ctx.ui.notify(plain(String(error)), "error");
+        } else ctx.ui.notify(plain(error instanceof Error ? error.message : String(error)), "error");
       }
     },
   });
@@ -369,7 +378,8 @@ export default function swarmExtension(pi: ExtensionAPI, runtime: Runtime = { ca
     const worker = board.members.find(m => m.name.toLowerCase() === name.toLowerCase() && (m.role === "worker" || m.role === "verifier"));
     if (!worker) return;
     if (!active) {
-      const reason = board.stopped ? "This swarm was stopped." : "Use /swarm resume in the original session first.";
+      const reason = board.stopped ? "This swarm was stopped. Use /swarm recover in the original session first."
+        : "Use /swarm resume in the original session first.";
       const warning = `Private message to @${name} not sent. ${reason}`;
       if (ctx.hasUI) ctx.ui.notify(warning, "warning");
       else info(ctx, warning);

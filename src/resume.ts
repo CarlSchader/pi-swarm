@@ -86,18 +86,18 @@ function receipt(file: string, create: boolean) {
 }
 
 /** Called synchronously after a successful journal append, never on passive restore. */
-export function remember(ctx: ExtensionContext, state: State): void {
+export function remember(ctx: ExtensionContext, state: State): boolean {
   const manager = ctx.sessionManager;
   const file = manager.getSessionFile?.();
-  if (!file || !ctx.isProjectTrusted?.()) return;
+  if (!file || !ctx.isProjectTrusted?.()) return false;
   const frame = manager.getLeafEntry?.() ?? manager.getBranch().at(-1);
   const previous = heads.get(manager);
-  if (!frame || !isFrame(frame) || frame.id === previous?.entry) return;
+  if (!frame || !isFrame(frame) || frame.id === previous?.entry) return false;
   if (frame.data?.id !== state.id) throw new Error("Wrong swarm journal; resume disabled.");
   const head = advance(frame.data.goal === undefined ? previous : undefined, frame);
   heads.set(manager, head);
   const current = origin(ctx, file);
-  if (!current) return;
+  if (!current) return false;
   if (head.origin && head.origin !== current) throw new Error("Swarm session or project replaced; resume disabled.");
   head.origin = current;
   const path = receipt(file, true);
@@ -105,15 +105,19 @@ export function remember(ctx: ExtensionContext, state: State): void {
   writeFileSync(temp, hash([current, head.digest]), { flag: "wx", mode: 0o600 });
   try { renameSync(temp, path); }
   catch (error) { unlinkSync(temp); throw error; }
+  return true;
 }
 
+export type Reconnect = "resume" | "recover";
+
 /** Check the actual current branch again at opt-in, not just the cached UI state. */
-export function verifyResume(ctx: ExtensionContext, state: State): void {
-  if (state.stopped) throw new Error("This swarm was stopped. Use /swarm <task> to start a new one.");
-  if (!ctx.isProjectTrusted?.()) throw new Error("Swarm resume requires the original trusted project. Check /trust.");
+export function verifyResume(ctx: ExtensionContext, state: State, action: Reconnect = "resume"): void {
+  if (action === "resume" && state.stopped) throw new Error("This swarm was stopped. Use /swarm recover in the original saved session.");
+  if (action === "recover" && state.stopped !== true) throw new Error("This swarm was not stopped. Use /swarm resume instead.");
+  if (!ctx.isProjectTrusted?.()) throw new Error("Reconnecting requires the original trusted project. Check /trust.");
   const manager = ctx.sessionManager;
   const file = manager.getSessionFile?.();
-  if (!file) throw new Error("Swarm resume requires a saved Pi session, not --no-session.");
+  if (!file) throw new Error("Reconnecting requires a saved Pi session, not --no-session.");
   try {
     const current = origin(ctx, file);
     if (!current) throw new Error("Missing session file.");

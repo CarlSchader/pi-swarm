@@ -55,7 +55,7 @@ Check whether the API also handles empty requests. Reuse the same workers.
 - **Direct messages:** During a swarm, start with an exact worker or verifier address followed by whitespace and text, e.g. `@api check edge cases`. If `api` also names a local file or directory, Pi warns and sends nothing. Use the board (`o`, then `m`) for the worker or `@./api` for the file. A killed member's address also warns without forwarding. Bare `@api`, paths like `@api/routes.ts`, and unknown names remain normal Pi input.
 - **Approvals/questions:** `Alt+J` or `/swarm answer` opens the next request for review. Unlike `agy`, `Ctrl+K` does not approve anything; Pi's default editor uses it to delete to the end of the line.
 - **Interrupt:** In the TUI, Esc during a coordinator response cancels just that turn. The swarm stays connected and workers may keep running and using quota. Esc doesn't retry the turn or schedule a stall nudge. A report addressed to `@coordinator` or a `/swarm <follow-up>` can still wake the coordinator, even if it was already queued.
-- **Stop:** `/swarm stop` or `/swarm cancel` cancels outstanding work, restores normal Pi tools and leaves the board for inspection. Starting `/tree` navigation or sending an RPC `abort` while the coordinator is running also stops the connected team. These stops are permanent. Closing the board doesn't stop work or undo edits.
+- **Stop:** `/swarm stop` or `/swarm cancel` cancels outstanding work, restores normal Pi tools and leaves the board for inspection. Starting `/tree` navigation or sending an RPC `abort` while the coordinator is running also stops the connected team. Use `/swarm recover` to reconnect a verified stopped team without restarting cancelled work. Closing the board doesn't stop work or undo edits.
 
 | Board key | Action |
 | --- | --- |
@@ -69,12 +69,16 @@ Check whether the API also handles empty requests. Reuse the same workers.
 
 ## Reconnect a saved team
 
-Switching sessions, reloading or quitting normally disconnects workers without permanently stopping the team. Reopening a session or navigating its tree shows only the branch's **read-only** board. Pi-swarm starts no workers or model calls. On passive or stopped boards, recognized `@worker` DMs are blocked, not forwarded to ordinary Pi chat.
+Reopening a session or navigating its tree shows only the branch's **read-only** board. Pi-swarm starts no workers or model calls. On passive or stopped boards, recognized `@worker` DMs are blocked, not forwarded to ordinary Pi chat.
 
-1. Open the original saved Pi session in its original trusted project. Check `/session` if unsure.
-2. Inspect `/swarm board`, then use `/swarm resume` to reconnect. Resume itself does not run a model. Send fresh work in chat or message a worker to continue.
+Open the original saved Pi session in its original trusted project. Check `/session` if unsure. Inspect `/swarm board`, then, while Pi is idle in the TUI or RPC, choose one:
 
-Resume checks Pi's project trust, session ID, file, working directory and latest journal on the current branch against a local receipt under `<agent-dir>/swarm/`. Copied, imported, forked, rewound, stopped and unverified older boards cannot reconnect. Neither can `--no-session` runs or sessions missing their receipt. Start a new team with `/swarm <task>` instead. Reconnecting doesn't restore running processes or unsent private messages.
+- **`/swarm resume`** after switching sessions, reloading or quitting normally. This reconnects a disconnected team, including one parked after `[done]`. Interrupted assignments can still be pending.
+- **`/swarm recover`** only if the board is **stopped**, including after Esc in older releases. This keeps the team, posts, briefs, workspaces, restrictions and recorded conversations. It discards old waits and pending deliveries. Killed members stay retired; everyone else waits for fresh input. After a later disconnect, use `/swarm resume` again.
+
+Neither command runs a model or restores processes or unsent private messages. Send new instructions in chat or message a worker to continue.
+
+Both commands check Pi's project trust, session ID, file, working directory and latest journal on the current branch against a local receipt under `<agent-dir>/swarm/`. Copied, imported, forked, rewound and unverified older boards cannot reconnect. Neither can `--no-session` runs or sessions missing their receipt. Start a new team with `/swarm <task>` instead.
 
 If you use `agent-session-sync`, keep opening the original session under `<agent-dir>/sessions/`. Pi-swarm accepts one backup hard link at the identical relative path under the private `$XDG_STATE_HOME/agent-session-sync/stage/pi/` directory (default `~/.local/state/agent-session-sync/stage/pi/`). It verifies both names refer to the same file. Unrecognized hard links, linked receipts and linked worker recordings remain blocked.
 

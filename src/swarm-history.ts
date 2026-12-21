@@ -55,6 +55,7 @@ function header(state: State) {
 export function journal(pi: ExtensionAPI, restored?: State) {
   let offset = restored?.posts.length ?? 0;
   let lastHeader = restored && header(restored);
+  let wasStopped = restored?.stopped;
   let previous = restored?.pendingPosts && queues(restored.pendingPosts);
   const members = new Map(restored?.members.map(m => [m.name, JSON.stringify(m)]));
   const channels = new Map(restored?.channels?.map(c => [c.name, JSON.stringify(c)]));
@@ -65,7 +66,8 @@ export function journal(pi: ExtensionAPI, restored?: State) {
     const next = pendingPosts && queues(pendingPosts);
     const pendingDelta = previous && next && diff(previous, next);
     const current = header(state);
-    const changed = state.members.filter(m => members.get(m.name) !== JSON.stringify(m));
+    // A raw 'working' frame restores differently when stopped. Pin the actual roster across that boundary.
+    const changed = stopped !== wasStopped ? state.members : state.members.filter(m => members.get(m.name) !== JSON.stringify(m));
     const updates = state.channels?.filter(c => channels.get(c.name) !== JSON.stringify(c));
     const moved = Object.entries(state.cursors ?? {}).filter(([name, n]) => cursors.get(name) !== n);
     if (!changed.length && !updates?.length && !moved.length && offset === posts.length && lastHeader === current &&
@@ -78,6 +80,7 @@ export function journal(pi: ExtensionAPI, restored?: State) {
     pi.appendEntry(journalTag, structuredClone(entry));
     offset = posts.length;
     lastHeader = current;
+    wasStopped = stopped;
     previous = next;
     for (const member of changed) members.set(member.name, JSON.stringify(member));
     for (const channel of updates ?? []) channels.set(channel.name, JSON.stringify(channel));

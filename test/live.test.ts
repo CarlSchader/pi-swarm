@@ -19,10 +19,11 @@ interface Completion {
   tools?: { function: { name: string } }[];
 }
 
-test("/swarm: cancellation, parked follow-ups, helper, saved Pi resume, privacy and hard stop", {
+test("/swarm: cancellation, parked follow-ups, helper, saved Pi resume, privacy and hard-stop recovery", {
   timeout: 60_000, skip: process.platform === "win32" && "requires POSIX process groups",
 }, async t => {
-  const server = createServer();
+  let requestCount = 0;
+  const server = createServer(() => { requestCount++; });
   const requests = on(server, "request", { signal: t.signal });
   const home = realpathSync(mkdtempSync(join(tmpdir(), "pi-swarm-live-")));
   let stop: (() => Promise<void>) | undefined;
@@ -343,6 +344,34 @@ test("/swarm: cancellation, parked follow-ups, helper, saved Pi resume, privacy 
     assert.match(ordinary.last, /Back to normal/);
     assert.deepEqual(ordinary.names.sort(), ["bash", "edit", "read", "write"]);
     await ordinary.settle("OK.");
+
+    // Reopen the stopped journal with the sync mirror still linked. Only a fresh DM may spend quota.
+    const before = requestCount;
+    assert.equal((await rpc({ type: "switch_session", sessionPath: saved.sessionFile })).cancelled, false);
+    await handled("/swarm board");
+    assert.match(notices.at(-1)!, /\(stopped\)[\s\S]*Summary sent/);
+    await handled("/swarm recover");
+    assert.match(notices.at(-1)!, /Swarm recovered/);
+    assert.equal((await rpc({ type: "get_state" })).isStreaming, false);
+    assert.equal(requestCount, before);
+    await handled("@author private question after recovery");
+    const recovered = await next("author");
+    assert.match(recovered.last, /private question after recovery/);
+    assert.match(recovered.history, /private answer after reload/);
+    await recovered.settle("private answer after recovery");
+    const after = authorRecording();
+    assert.equal(after.file, original.file);
+    assert.ok(after.history.startsWith(recording.history));
+    assert.match(after.history, /private answer after recovery/);
+
+    assert.equal((await rpc({ type: "switch_session", sessionPath: saved.sessionFile })).cancelled, false);
+    await handled("/swarm resume");
+    assert.match(notices.at(-1)!, /reconnected/i);
+    await handled("/swarm board");
+    assert.match(notices.at(-1)!, /@author \(worker\) waiting[\s\S]*@lint .*killed[\s\S]*Ownership confirmed[\s\S]*Stopped by the user/);
+    assert.equal((await rpc({ type: "get_state" })).isStreaming, false);
+    assert.equal(requestCount, before + 1);
+    await handled("/swarm stop");
     prompt("/swarm board", "final");
   }
 

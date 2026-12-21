@@ -134,6 +134,23 @@ export class Swarm {
     }
   }
 
+  /** Reset delivery only after the stopped snapshot, including its old queues, passed validation. */
+  recover(): void {
+    if (this.disposed || !this.state.stopped) throw new Error("Expected a stopped swarm.");
+    this.state.stopped = this.state.done = false;
+    delete this.lead.progress;
+    for (const m of this.state.members) {
+      delete m.wait;
+      if (m.state === "killed") continue;
+      m.state = "waiting";
+      delete m.error;
+      // A passive stop can retain mail. A new DM or wait must not drain pre-stop work.
+      this.cursors[m.name] = this.state.posts.length;
+      this.inbox.set(m, inbox(this.state.posts.length));
+    }
+    this.state.pendingPosts = {};
+  }
+
   private snapshotPending(): void {
     const pending: Record<string, number[]> = {};
     for (const [m, { queue }] of this.inbox) {

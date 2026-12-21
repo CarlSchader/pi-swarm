@@ -3,9 +3,10 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate } from "node:timers/promises";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { SessionManager, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, type ExtensionToolContext, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import extension from "../src/index.ts";
+import { remember } from "../src/resume.ts";
 import { journal, restoreBoard } from "../src/swarm-history.ts";
 import { Swarm } from "../src/engine.ts";
 import type { Hooks, State } from "../src/types.ts";
@@ -39,7 +40,7 @@ function harness(mode = "tui", existing: string[] = [], cwd = process.cwd()) {
   const views: Source[] = [];
   const h = {
     mode, model, idle: true, aborted: false, pending: 0, answered: 0, dismissed: 0, disposed: 0, closed: 0,
-    signal: undefined as AbortSignal | undefined,
+    signal: undefined as AbortSignal | undefined, disposing: undefined as Promise<void> | undefined,
     captures: 0, policy: () => ({ args: [], tag: "startup" }), policyError: false,
     loadout: ["read", "edit", "Agent", "misc"],
     available: [model, alternate, { provider: "local", id: "excluded" }],
@@ -88,7 +89,7 @@ function harness(mode = "tui", existing: string[] = [], cwd = process.cwd()) {
       async answer() { h.answered++; h.pending--; }
       transcript(name: string) { return [`${name} transcript`]; }
       async remove(name: string) { removed.push(name); }
-      async dispose() { h.disposed++; }
+      async dispose() { h.disposed++; await h.disposing; }
     },
     SwarmUI: class {
       constructor(_ctx: ExtensionContext, source: Source) { views.push(source); }
@@ -141,8 +142,15 @@ test("only an explicit task or verified resume opts in; the existing /agents com
   const command = x.commands.get("swarm")!;
   assert.match(command.description!, /quota heavy/i);
   assert.deepEqual(await command.getArgumentCompletions!("b"), [{ value: "board", label: "board" }]);
+  assert.deepEqual(await command.getArgumentCompletions!("rec"), [{ value: "recover", label: "recover" }]);
   await x.command("");
-  assert.match(x.notices[0], /\/swarm <task>/);
+  assert.match(x.notices[0], /\/swarm <task>.*\/swarm recover/);
+  for (const args of ["recover team", "recover\n--force", "Recover"]) {
+    await x.command(args);
+    assert.match(x.notices.at(-1)!, /Usage: \/swarm recover/);
+  }
+  await x.command("recover");
+  assert.match(x.notices.at(-1)!, /No saved swarm/);
   await x.command("board");
   await x.command("agents");
   await x.command("resume");
@@ -755,7 +763,7 @@ test("coordinator forwards board selectors, channels and wait options", async t 
   assert.deepEqual(x.state().members.find(m => m.name === "coordinator")?.wait, { since: 2, mentions_only: false });
 });
 
-test("stop on a verified passive board revokes resume without touching ordinary Pi", async t => {
+function savedHarness(t: TestContext, mode = "tui") {
   const cwd = mkdtempSync(join(tmpdir(), "pi-swarm-passive-"));
   const original = process.env.PI_CODING_AGENT_DIR;
   process.env.PI_CODING_AGENT_DIR = join(cwd, "agent");
@@ -764,11 +772,16 @@ test("stop on a verified passive board revokes resume without touching ordinary 
     else process.env.PI_CODING_AGENT_DIR = original;
     rmSync(cwd, { recursive: true, force: true });
   });
-  const x = harness("tui", [], cwd);
+  const x = harness(mode, [], cwd);
   const manager = SessionManager.create(cwd, join(cwd, "sessions"));
   manager.appendMessage({ role: "user", content: "hello", timestamp: Date.now() });
   Object.assign(x.ctx, { sessionManager: manager, isProjectTrusted: () => true });
   x.pi.appendEntry = (type, data) => manager.appendCustomEntry(type, data);
+  return { ...x, manager };
+}
+
+test("stop on a verified passive board revokes resume without touching ordinary Pi", async t => {
+  const x = savedHarness(t);
   await x.command("original");
   await x.add("author");
   await setImmediate();
@@ -788,9 +801,122 @@ test("stop on a verified passive board revokes resume without touching ordinary 
   await x.event("session_tree");
   x.h.idle = true;
   await x.command("resume");
-  assert.match(x.notices.at(-1)!, /stopped/i);
+  assert.match(x.notices.at(-1)!, /^This swarm was stopped.*\/swarm recover/);
   assert.deepEqual(x.state().posts, posts);
   assert.equal(x.pools.length, 1);
+});
+
+test("recover after a passive stop keeps the team and permissions but cancels pending assignments", async t => {
+  const x = savedHarness(t);
+  await x.command("original");
+  await x.manage("channel", { op: "create", channel: "docs" });
+  await x.add("author", { channels: ["docs"], workspace: "branch", readOnly: true });
+  await setImmediate();
+  x.h.run = async (_member, _prompt, signal, tools) => {
+    tools.wait!({ mentions_only: false });
+    return new Promise(resolve => signal.addEventListener("abort", () => resolve(undefined)));
+  };
+  await x.runs[0][3].manage!({ action: "add", name: "qa", role: "verifier", brief: "Proofread", fork: "author" });
+  await setImmediate();
+  await x.manage("kill", { target: "author" });
+  await x.call("post_message", { text: "@qa cancelled work" });
+  await x.manage("finish", { summary: "park" });
+  await x.event("agent_settled", { aborted: false });
+  await x.event("session_shutdown");
+  await x.event("session_start");
+  await x.command("recover");
+  assert.match(x.notices.at(-1)!, /not stopped.*\/swarm resume/);
+  await x.command("stop");
+  const stopped = x.state();
+  assert.deepEqual(stopped.pendingPosts, { qa: [2, 3] });
+  const qa = stopped.members.at(-1)!;
+  assert.ok(qa.state === "paused" && qa.wait && qa.error && qa.readOnly && qa.workspace === "branch");
+  x.h.idle = false;
+  await x.command("recover");
+  assert.match(x.notices.at(-1)!, /Wait for Pi/);
+  assert.equal(x.pools.length, 1);
+  x.h.idle = true;
+  x.h.loadout = ["read"];
+  await x.command("recover");
+  assert.match(x.notices.at(-1)!, /Swarm recovered/);
+  assert.ok(stopped.stopped && x.views.at(-1)!.connected?.());
+  assert.equal(x.pools[1].id, stopped.id);
+  assert.deepEqual(x.pools[1].tools, ["read"]);
+  const live = x.state();
+  assert.deepEqual(live.posts, stopped.posts);
+  assert.deepEqual(live.channels, stopped.channels);
+  assert.deepEqual(live.pendingPosts, {});
+  assert.equal(live.members[0].progress, undefined);
+  assert.equal(live.members[2].state, "killed");
+  const expected = { ...qa, state: "waiting" };
+  delete expected.wait;
+  delete expected.error;
+  assert.deepEqual(live.members.at(-1), expected);
+  assert.deepEqual(restoreBoard(x.ctx), live);
+  await x.command("recover");
+  assert.match(x.notices.at(-1)!, /Already connected/);
+  assert.equal(x.pools.length, 2);
+  x.h.run = async () => undefined;
+  await x.input("@author blocked");
+  await x.input("@qa fresh DM");
+  await setImmediate();
+  assert.equal(x.runs.length, 3);
+  assert.match(x.runs[2][1], /fresh DM/);
+  assert.equal(x.wakes.length, 0);
+  assert.equal(x.messages.length, 1);
+  await x.event("session_shutdown");
+});
+
+test("recovery cannot overlap stop or report success without saving the continuation and receipt", async t => {
+  const x = savedHarness(t, "rpc");
+  await x.command("original");
+  await x.event("agent_settled", { aborted: false });
+  let release!: () => void;
+  x.h.disposing = new Promise(resolve => { release = resolve; });
+  const stopping = x.command("stop");
+  assert.equal(x.h.disposed, 1);
+  await x.command("recover");
+  assert.match(x.notices.at(-1)!, /finish disconnecting/);
+  assert.equal(x.pools.length, 1);
+  release();
+  await stopping;
+  const before = x.manager.getLeafId();
+  const append = x.pi.appendEntry;
+  for (const fail of [() => { throw new Error("disk full"); }, () => {}]) {
+    x.pi.appendEntry = fail;
+    await x.command("recover");
+    assert.match(x.notices.at(-1)!, /disk full|Could not save/);
+    assert.equal(x.manager.getLeafId(), before);
+    assert.ok(restoreBoard(x.ctx)!.stopped && !x.h.loadout.includes("swarm"));
+    assert.equal(x.h.disposed, x.pools.length);
+    await assert.rejects(x.manage("status"), /No active/);
+  }
+  x.pi.appendEntry = append;
+  await x.command("recover");
+  assert.match(x.notices.at(-1)!, /Swarm recovered/);
+  assert.equal(restoreBoard(x.ctx)!.stopped, false);
+  assert.equal(x.messages.length, 1);
+  await x.event("session_shutdown");
+});
+
+test("recover rejects an untrusted or invalid stopped roster before activating tools or workers", async t => {
+  const x = savedHarness(t);
+  const state = Swarm.initial("saved", "local/primary");
+  state.stopped = state.done = true;
+  state.members.push({ name: "parent", role: "worker", brief: "read", state: "waiting", model: "local/primary", readOnly: true },
+    { name: "child", role: "worker", brief: "edit", state: "paused", model: "local/primary", owner: "parent" });
+  journal(x.pi)(state);
+  assert.ok(remember(x.ctx, state));
+  const before = x.manager.getLeafId();
+  await x.event("session_start");
+  for (const trusted of [false, true]) {
+    x.ctx.isProjectTrusted = () => trusted;
+    await x.command("recover");
+    assert.match(x.notices.at(-1)!, trusted ? /permissions/ : /trusted project/);
+    assert.equal(x.manager.getLeafId(), before);
+    assert.ok(x.state().stopped && !x.views.at(-1)!.connected?.() && !x.h.loadout.includes("swarm"));
+    assert.equal(x.pools.length + x.messages.length + x.wakes.length, 0);
+  }
 });
 
 test("non-TUI abort still stops workers and discards pending reports", async () => {
