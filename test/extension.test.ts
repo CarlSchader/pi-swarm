@@ -520,6 +520,34 @@ test("parked TUI accepts private input and fresh work on the original coordinato
   assert.equal(x.pools.length, 1);
 });
 
+test("worker posts cannot unlock report-only calls before a coordinator wake is delivered", async t => {
+  const x = harness();
+  t.after(async () => { await x.event("session_shutdown"); });
+  x.h.loadout.push("bash");
+  await x.command("check");
+  await x.event("agent_start");
+  await x.add("qa");
+  await setImmediate();
+  const worker = x.runs[0][3];
+  const bash = () => x.event("tool_call", { toolName: "bash" });
+  const boundary = { entries: [], outcome: "completed" };
+  for (const completion of ["finish", "post_message"]) {
+    if (completion === "finish") await x.manage("finish", { summary: "Checked" });
+    else await x.call(completion, { text: "[done] Checked" });
+    worker.post("Unrelated update");
+    assert.equal(x.state().done, false); // The board reopened, not the coordinator.
+    assert.ok(await bash(), "sibling call");
+    await assert.rejects(x.call("read_board"), /Report results only/);
+    assert.equal(await x.event("turn_end", boundary), undefined);
+    worker.post("@coordinator new evidence");
+    await setImmediate();
+    assert.ok(await bash(), "pending wake during report");
+    assert.match(JSON.stringify(await x.event("agent_before_settle", boundary)), /new evidence/);
+    assert.equal(await bash(), undefined);
+    await x.manage("status");
+  }
+});
+
 test("finish does not lose a pending report, a queued task or a later worker wake", async t => {
   const x = harness();
   t.after(async () => { await x.event("session_shutdown"); });

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { once } from "node:events";
+import { EventEmitter, once } from "node:events";
 import { copyFileSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -12,11 +12,12 @@ const root = dirname(import.meta.dirname);
 const pi = join(root, "node_modules/.bin/pi");
 type Call = [string, object];
 type Reply = string | Call | Call[];
+type Step = Reply | (() => Reply | Promise<Reply>);
 const add: Reply = ["swarm", { action: "add", name: "qa", role: "verifier", brief: "Check the file", model: "local/review" }];
 const park: Reply = ["swarm_wait", {}];
 
 // A local scripted completions endpoint; no credentials, user configuration, or external calls.
-async function run(t: TestContext, mode: "print" | "json", task: string, lead: Reply[], review: Reply[] = [],
+async function run(t: TestContext, mode: "print" | "json", task: string, lead: Step[], review: Step[] = [],
   resume?: "saved" | "trusted-copy", ...flags: string[]) {
   const home = mkdtempSync(join(tmpdir(), "pi-swarm-headless-"));
   let interrupt: () => void;
@@ -26,7 +27,8 @@ async function run(t: TestContext, mode: "print" | "json", task: string, lead: R
       model: string; messages: unknown[]; tools?: { function: { name: string } }[];
     };
     requests.push({ model, history: JSON.stringify(messages), tools: tools.map(tool => tool.function.name) });
-    const reply = (model === "lead" ? lead : review).shift();
+    const step = (model === "lead" ? lead : review).shift();
+    const reply = typeof step === "function" ? await step() : step;
     if (reply === "interrupt") {
       interrupt(); // Keep this worker request outstanding until Pi aborts it.
       return;
@@ -120,6 +122,42 @@ for (const mode of ["print", "json"] as const) {
     }
   });
 }
+
+test("a worker post mid-report cannot authorize a hidden shell call", async t => {
+  const events = new EventEmitter();
+  const reporting = once(events, "reporting");
+  const posted = once(events, "posted");
+  const result = await run(t, "print", "check", [
+    add, ["swarm", { action: "finish", summary: "Checked" }],
+    async () => {
+      events.emit("reporting");
+      await posted; // Hold the model response until the worker has its post receipt.
+      return ["bash", { command: "printf late" }];
+    },
+    "Final report",
+  ], [
+    async () => { await reporting; return ["post_message", { text: "Unrelated update" }]; },
+    () => { events.emit("posted"); return park; },
+  ]);
+  assert.equal(result.code, 0, result.stderr);
+  assert.match(result.requests.filter(r => r.model === "review")[1].history, /Posted #3/);
+  const [, , report, retry] = result.requests.filter(r => r.model === "lead");
+  assert.deepEqual(report.tools, []);
+  assert.match(retry.history, /Report results only/);
+  assert.deepEqual(retry.tools, []);
+});
+
+test("a /swarm task queued at agent_end restores only enabled tools at agent_before_settle", async t => {
+  const result = await run(t, "print", "check", [
+    ["post_message", { text: "[done] Checked" }], "First report", ["swarm", { action: "status" }], "Final report",
+  ]);
+  assert.equal(result.code, 0, result.stderr);
+  const [, report, follow, status] = result.requests;
+  assert.deepEqual(report.tools, []);
+  assert.match(follow.history, /\/swarm Check again/);
+  assert.deepEqual(follow.tools.sort(), ["bash", "post_board", "post_message", "read_board", "swarm", "swarm_wait"]);
+  assert.match(status.history, /check · live · 1 posts/);
+});
 
 test("disabling bash in Pi also removes it from ordinary workers", async t => {
   const result = await run(t, "print", "check", [add, park, "Done"], ["Checked"], undefined, "--tools", "-bash");

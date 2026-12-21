@@ -65,6 +65,7 @@ function required(value: string | undefined, field: string): string {
 export interface Coordinator {
   swarm: Swarm;
   headless: boolean;
+  reportOnly: boolean;
   remove(name: string): Promise<void>;
   wait(): void;
 }
@@ -128,12 +129,12 @@ export function registerCoordinatorTools(pi: ExtensionAPI, current: () => Coordi
   function blocked(name: string, declaring = false) {
     const active = current();
     // prepareLoadout sees the proposed selection; recheck the live one at execution.
-    return active && (active.swarm.state.done || !planningTools.has(name) ||
+    return active && (active.reportOnly || !planningTools.has(name) ||
       (active.headless && name === "ask_user_question") || (!declaring && !pi.getActiveTools().includes(name)));
   }
   pi.on("tool_call", event => {
     if (blocked(event.toolName)) {
-      return { block: true, reason: current()?.swarm.state.done
+      return { block: true, reason: current()?.reportOnly
         ? "The swarm has finished. Report results only; do not implement changes."
         : "Delegate implementation to swarm members. Use only enabled coordinator tools." };
     }
@@ -152,7 +153,7 @@ export function registerCoordinatorTools(pi: ExtensionAPI, current: () => Coordi
         signal?.throwIfAborted();
         const active = current();
         if (!active) throw new Error("No active user-requested swarm.");
-        if (active.swarm.state.done) throw new Error("Swarm parked. Report results only until the next user request or board wake.");
+        if (active.reportOnly) throw new Error("Swarm parked. Report results only until the next user request or board wake.");
         const text = await run(active, args, ctx);
         return { content: [{ type: "text", text }], details: undefined, terminate: name === "swarm_wait" };
       },
